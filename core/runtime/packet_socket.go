@@ -1,0 +1,304 @@
+package runtime
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"ConnectWithMe/core/contract"
+	"ConnectWithMe/core/model"
+)
+
+const (
+	// DefaultSubscriptionQueueDepth is the bounded per-subscription packet queue depth (05 §0.2).
+	DefaultSubscriptionQueueDepth = 1024
+	maxDatagramReadBytes          = 65536
+)
+
+type queuedPacket struct {
+	data []byte
+	from contract.PacketAddr
+}
+
+// SharedPacketSocket multiplexes a single underlying contract.PacketSocket across
+// multiple prioritized subscribers using stateless PacketClassifier predicates.
+type SharedPacketSocket struct {
+	id  string
+	raw contract.PacketSocket
+
+	mu          sync.RWMutex
+	subs        []*packetSubscription
+	nextSeq     uint64
+	attachments map[string]any
+
+	unmatchedDrops atomic.Uint64
+	overflowDrops  atomic.Uint64
+
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closedCh  chan struct{}
+	wg        sync.WaitGroup
+}
+
+// NewSharedPacketSocket wraps raw in a SharedPacketSocket and starts its single read loop.
+func NewSharedPacketSocket(id string, raw contract.PacketSocket) (*SharedPacketSocket, error) {
+	if raw == nil {
+		return nil, errors.New("runtime: nil PacketSocket")
+	}
+	s := &SharedPacketSocket{
+		id:          id,
+		raw:         raw,
+		attachments: make(map[string]any),
+		closedCh:    make(chan struct{}),
+	}
+	s.wg.Add(1)
+	go s.readLoop()
+	return s, nil
+}
+
+func (s *SharedPacketSocket) ID() string {
+	return s.id
+}
+
+func (s *SharedPacketSocket) LocalEndpoint() model.EndpointDesc {
+	return s.raw.LocalEndpoint()
+}
+
+func (s *SharedPacketSocket) ResolveAddr(ep model.EndpointDesc) (contract.PacketAddr, error) {
+	return s.raw.ResolveAddr(ep)
+}
+
+// DroppedUnmatched returns the number of inbound datagrams discarded because no classifier matched.
+func (s *SharedPacketSocket) DroppedUnmatched() uint64 {
+	return s.unmatchedDrops.Load()
+}
+
+// DroppedOverflow returns the total number of oldest queued datagrams evicted due to subscriber queue overflow.
+func (s *SharedPacketSocket) DroppedOverflow() uint64 {
+	return s.overflowDrops.Load()
+}
+
+// Attachment returns per-socket shared state under key, calling create at most once if absent.
+func (s *SharedPacketSocket) Attachment(key string, create func() any) any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if val, ok := s.attachments[key]; ok {
+		return val
+	}
+	if create == nil {
+		return nil
+	}
+	val := create()
+	s.attachments[key] = val
+	return val
+}
+
+// Subscribe registers a prioritized datagram consumer on this shared socket.
+func (s *SharedPacketSocket) Subscribe(name string, priority int, match contract.PacketClassifier) (contract.PacketSubscription, error) {
+	if match == nil {
+		return nil, errors.New("runtime: nil PacketClassifier")
+	}
+	if s.closed.Load() {
+		return nil, contract.ErrClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return nil, contract.ErrClosed
+	}
+
+	s.nextSeq++
+	sub := &packetSubscription{
+		parent:   s,
+		name:     name,
+		priority: priority,
+		seq:      s.nextSeq,
+		match:    match,
+		ch:       make(chan queuedPacket, DefaultSubscriptionQueueDepth),
+		closedCh: make(chan struct{}),
+	}
+	s.subs = append(s.subs, sub)
+	slices.SortStableFunc(s.subs, func(a, b *packetSubscription) int {
+		if a.priority != b.priority {
+			if a.priority > b.priority {
+				return -1
+			}
+			return 1
+		}
+		if a.seq < b.seq {
+			return -1
+		}
+		if a.seq > b.seq {
+			return 1
+		}
+		return 0
+	})
+	return sub, nil
+}
+
+func (s *SharedPacketSocket) unsubscribe(target *packetSubscription) {
+	s.mu.Lock()
+	for i, sub := range s.subs {
+		if sub == target {
+			s.subs = append(s.subs[:i], s.subs[i+1:]...)
+			break
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *SharedPacketSocket) readLoop() {
+	defer s.wg.Done()
+	buf := make([]byte, maxDatagramReadBytes)
+	for {
+		n, from, err := s.raw.ReadFrom(buf)
+		if err != nil {
+			if s.closed.Load() || errors.Is(err, net.ErrClosed) || errors.Is(err, contract.ErrClosed) {
+				return
+			}
+			return
+		}
+		if n < 0 {
+			continue
+		}
+		pkt := buf[:n]
+
+		s.mu.RLock()
+		var matched *packetSubscription
+		for _, sub := range s.subs {
+			if !sub.closed.Load() && sub.match(pkt, from) {
+				matched = sub
+				break
+			}
+		}
+		s.mu.RUnlock()
+
+		if matched == nil {
+			s.unmatchedDrops.Add(1)
+			continue
+		}
+
+		cp := make([]byte, n)
+		copy(cp, pkt)
+		matched.enqueue(queuedPacket{data: cp, from: from})
+	}
+}
+
+// Close closes the underlying PacketSocket and all active subscriptions.
+func (s *SharedPacketSocket) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		close(s.closedCh)
+		err = s.raw.Close()
+
+		s.mu.Lock()
+		subs := slices.Clone(s.subs)
+		s.subs = nil
+		s.mu.Unlock()
+
+		for _, sub := range subs {
+			sub.closeInternal(false)
+		}
+	})
+	s.wg.Wait()
+	return err
+}
+
+type packetSubscription struct {
+	parent   *SharedPacketSocket
+	name     string
+	priority int
+	seq      uint64
+	match    contract.PacketClassifier
+	ch       chan queuedPacket
+
+	overflowDrops atomic.Uint64
+	closed        atomic.Bool
+	closeOnce     sync.Once
+	closedCh      chan struct{}
+}
+
+func (sub *packetSubscription) enqueue(qp queuedPacket) {
+	if sub.closed.Load() {
+		return
+	}
+	select {
+	case sub.ch <- qp:
+		return
+	default:
+	}
+
+	// Queue full: drop oldest and push newest (03 §2.2).
+	select {
+	case <-sub.ch:
+		sub.overflowDrops.Add(1)
+		sub.parent.overflowDrops.Add(1)
+	default:
+	}
+	select {
+	case sub.ch <- qp:
+	default:
+		// Another writer filled the slot concurrently; count drop.
+		sub.overflowDrops.Add(1)
+		sub.parent.overflowDrops.Add(1)
+	}
+}
+
+func (sub *packetSubscription) ReadFrom(p []byte) (int, contract.PacketAddr, error) {
+	for {
+		if sub.closed.Load() {
+			return 0, nil, contract.ErrClosed
+		}
+		select {
+		case qp := <-sub.ch:
+			if len(p) < len(qp.data) {
+				copy(p, qp.data)
+				return len(p), qp.from, fmt.Errorf("runtime: packet truncated (%d > %d)", len(qp.data), len(p))
+			}
+			n := copy(p, qp.data)
+			return n, qp.from, nil
+		default:
+		}
+
+		select {
+		case qp := <-sub.ch:
+			if len(p) < len(qp.data) {
+				copy(p, qp.data)
+				return len(p), qp.from, fmt.Errorf("runtime: packet truncated (%d > %d)", len(qp.data), len(p))
+			}
+			n := copy(p, qp.data)
+			return n, qp.from, nil
+		case <-sub.closedCh:
+			return 0, nil, contract.ErrClosed
+		case <-sub.parent.closedCh:
+			return 0, nil, contract.ErrClosed
+		}
+	}
+}
+
+func (sub *packetSubscription) WriteTo(p []byte, to contract.PacketAddr) (int, error) {
+	if sub.closed.Load() || sub.parent.closed.Load() {
+		return 0, contract.ErrClosed
+	}
+	return sub.parent.raw.WriteTo(p, to)
+}
+
+func (sub *packetSubscription) Close() error {
+	sub.closeInternal(true)
+	return nil
+}
+
+func (sub *packetSubscription) closeInternal(removeFromParent bool) {
+	sub.closeOnce.Do(func() {
+		sub.closed.Store(true)
+		close(sub.closedCh)
+		if removeFromParent {
+			sub.parent.unsubscribe(sub)
+		}
+	})
+}
