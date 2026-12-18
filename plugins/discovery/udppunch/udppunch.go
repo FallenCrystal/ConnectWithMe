@@ -106,6 +106,8 @@ type Plugin struct {
 	coordMu         sync.Mutex
 	pendingReady    map[string]pendingPunch // punchID -> waiter
 	activeInitiator map[model.NodeID]bool   // peer -> initiator punch in flight
+	activeResponder map[model.NodeID]bool   // peer -> responder PRIME worker in flight
+	proposeSem      chan struct{}           // bounded concurrency limiter for incoming punch_propose workers
 
 	wg sync.WaitGroup
 }
@@ -118,6 +120,8 @@ func New() *Plugin {
 		localCandAddrs:  make(map[string]string),
 		pendingReady:    make(map[string]pendingPunch),
 		activeInitiator: make(map[model.NodeID]bool),
+		activeResponder: make(map[model.NodeID]bool),
+		proposeSem:      make(chan struct{}, maxConcurrentProposals),
 	}
 }
 
@@ -159,6 +163,7 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 		cfg.Scope = model.ScopeNetwork
 	}
 	cfg.AnnounceAddresses = slices.Clone(cfg.AnnounceAddresses)
+	cfg.DenyRemoteCIDRs = slices.Clone(cfg.DenyRemoteCIDRs)
 	cfg.Tags = slices.Clone(cfg.Tags)
 
 	if err := cfg.Validate(); err != nil {
@@ -265,6 +270,20 @@ func (p *Plugin) Start(ctx context.Context) error {
 	if p.localCandAddrs == nil {
 		p.localCandAddrs = make(map[string]string)
 	}
+	p.coordMu.Lock()
+	if p.pendingReady == nil {
+		p.pendingReady = make(map[string]pendingPunch)
+	}
+	if p.activeInitiator == nil {
+		p.activeInitiator = make(map[model.NodeID]bool)
+	}
+	if p.activeResponder == nil {
+		p.activeResponder = make(map[model.NodeID]bool)
+	}
+	if p.proposeSem == nil {
+		p.proposeSem = make(chan struct{}, maxConcurrentProposals)
+	}
+	p.coordMu.Unlock()
 	p.wg.Add(1)
 	p.mu.Unlock()
 
@@ -326,6 +345,7 @@ func (p *Plugin) Stop(_ context.Context) error {
 	pending := p.pendingReady
 	p.pendingReady = make(map[string]pendingPunch)
 	clear(p.activeInitiator)
+	clear(p.activeResponder)
 	p.coordMu.Unlock()
 
 	for _, ent := range pending {
@@ -383,7 +403,7 @@ func (p *Plugin) Punch(ctx context.Context, target model.NodeID, peerAddrs []str
 
 	role := ElectRole(localID, target)
 	if role == RoleInitiator {
-		return p.runInitiatorAttach(punchCtx, target, peerAddrs, cfg.Socket, cfg.MaxDatagramBytes, false, 0)
+		return p.runInitiatorAttach(punchCtx, target, peerAddrs, cfg.Socket, cfg.MaxDatagramBytes, false, 0, cfg.MaxRetries+1)
 	}
 	return p.runResponderTrigger(punchCtx, target, peerAddrs, cfg.Socket, true)
 }
@@ -467,12 +487,44 @@ func (p *Plugin) handleCandidateEvent(data any) {
 
 func (p *Plugin) handleObservedEndpoint(oe contract.ObservedEndpointEvent) {
 	p.mu.Lock()
-	if !p.started || oe.Transport != "udp" || oe.SocketID != p.cfg.Socket {
+	if !p.started || p.host == nil || oe.Transport != "udp" || oe.SocketID != p.cfg.Socket {
 		p.mu.Unlock()
 		return
 	}
-	norm, ok := normalizeUDPEndpoint(oe.Endpoint.Value)
-	if !ok {
+	h := p.host
+	logger := p.logger
+	p.mu.Unlock()
+
+	if oe.Endpoint.Kind != "" && oe.Endpoint.Kind != model.EndpointKindIP {
+		return
+	}
+	isAnchor := false
+	for _, s := range h.Sessions() {
+		if s.Peer.NodeID == oe.Reporter && s.Peer.Grants.IsAnchor {
+			isAnchor = true
+			break
+		}
+	}
+	if !isAnchor {
+		if logger != nil {
+			logger.Debug("ignoring observed endpoint from non-anchor peer",
+				"reporter", oe.Reporter, "socket_id", oe.SocketID)
+		}
+		return
+	}
+
+	ap, err := netip.ParseAddrPort(oe.Endpoint.Value)
+	if err != nil || !ap.IsValid() || ap.Port() == 0 || isDisallowedStaticIP(ap.Addr()) {
+		if logger != nil {
+			logger.Debug("ignoring invalid udp observed endpoint",
+				"reporter", oe.Reporter, "socket_id", oe.SocketID, "value", oe.Endpoint.Value)
+		}
+		return
+	}
+	norm := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
+
+	p.mu.Lock()
+	if !p.started {
 		p.mu.Unlock()
 		return
 	}
@@ -618,11 +670,11 @@ func (p *Plugin) localAddressesForSocket(socketID string, sock contract.SharedPa
 	return out
 }
 
-func (p *Plugin) gatherPeerAddresses(h contract.NetworkHost, target model.NodeID, priorityLists ...[]string) []string {
-	var out []string
+func (p *Plugin) gatherPeerAddresses(h contract.NetworkHost, target model.NodeID, deny schema.CIDRList, priorityLists ...[]string) []string {
+	var raw []string
 	for _, list := range priorityLists {
 		for _, a := range list {
-			out = appendUniqueValidAddr(out, a)
+			raw = appendUniqueValidAddr(raw, a)
 		}
 	}
 	if h != nil {
@@ -630,19 +682,19 @@ func (p *Plugin) gatherPeerAddresses(h contract.NetworkHost, target model.NodeID
 			switch cand.HandlerType {
 			case transportUDPType:
 				if addr := extractAddressFromSpec(cand.Spec); addr != "" {
-					out = appendUniqueValidAddr(out, addr)
+					raw = appendUniqueValidAddr(raw, addr)
 				}
 			case PluginType:
 				var ds DialSpec
 				if err := json.Unmarshal(cand.Spec, &ds); err == nil {
 					for _, a := range ds.AllAddresses() {
-						out = appendUniqueValidAddr(out, a)
+						raw = appendUniqueValidAddr(raw, a)
 					}
 				}
 			}
 		}
 	}
-	return out
+	return filterRemoteAddresses(raw, deny)
 }
 
 // --- Signaling ---
@@ -704,11 +756,29 @@ func (p *Plugin) onPunchPropose(from model.NodeID, sig punchSignal) {
 	sock := p.sock
 	primeWriter := p.primeWriter
 	logger := p.logger
+	sem := p.proposeSem
+	if sem == nil {
+		p.mu.Unlock()
+		return
+	}
+	select {
+	case sem <- struct{}{}:
+	default:
+		p.mu.Unlock()
+		if logger != nil {
+			logger.Warn("dropping punch_propose: concurrent worker limit reached",
+				"peer", from, "punch_id", sig.PunchID, "limit", cap(sem))
+		}
+		return
+	}
 	p.wg.Add(1)
 	p.mu.Unlock()
 
 	go func() {
-		defer p.wg.Done()
+		defer func() {
+			<-sem
+			p.wg.Done()
+		}()
 
 		localID := h.Local().NodeID
 		if from == localID {
@@ -731,7 +801,7 @@ func (p *Plugin) onPunchPropose(from model.NodeID, sig punchSignal) {
 			return
 		}
 
-		peerAddrs := p.gatherPeerAddresses(h, from, sanitizeAddresses(sig.Addresses))
+		peerAddrs := p.gatherPeerAddresses(h, from, cfg.DenyRemoteCIDRs, sanitizeAddresses(sig.Addresses))
 		localAddrs := p.localAddressesForSocket(cfg.Socket, sock)
 		role := ElectRole(localID, from)
 
@@ -747,10 +817,24 @@ func (p *Plugin) onPunchPropose(from model.NodeID, sig punchSignal) {
 		}
 
 		if role == RoleResponder {
+			if !p.tryClaimResponder(from) {
+				if logger != nil {
+					logger.Debug("rejecting concurrent responder punch_propose: peer already priming",
+						"peer", from, "punch_id", sig.PunchID)
+				}
+				_ = p.sendPunchSignal(runCtx, h, from, punchSignal{
+					Type:    sigPunchReject,
+					PunchID: sig.PunchID,
+					Code:    "busy",
+				})
+				return
+			}
+			defer p.releaseResponder(from)
+
 			// Responder opens its NAT pinhole BEFORE sending punch_ready by emitting the first
-			// PRIME packet synchronously, then continues the remaining burst asynchronously.
+			// PRIME packet synchronously, then continues the remaining burst.
 			if len(peerAddrs) > 0 {
-				p.emitPrimeOnce(sock, primeWriter, peerAddrs)
+				p.emitPrimeOnce(sock, primeWriter, peerAddrs, cfg.DenyRemoteCIDRs)
 			}
 			_ = p.sendPunchSignal(runCtx, h, from, punchSignal{
 				Type:        sigPunchReady,
@@ -762,7 +846,7 @@ func (p *Plugin) onPunchPropose(from model.NodeID, sig punchSignal) {
 			})
 			if len(peerAddrs) > 0 && cfg.PrimeBurstCount > 1 {
 				interval := cfg.PrimeBurstInterval.AsDuration()
-				p.emitPrimeBurst(runCtx, sock, primeWriter, peerAddrs, cfg.PrimeBurstCount-1, interval, true)
+				p.emitPrimeBurst(runCtx, sock, primeWriter, peerAddrs, cfg.DenyRemoteCIDRs, cfg.PrimeBurstCount-1, interval, true)
 			}
 			return
 		}
@@ -909,13 +993,13 @@ func (c *connector) Connect(ctx context.Context, target model.NodeID, rawSpec an
 		return nil, err
 	}
 
-	targetAddr, err := pickResolvableAddr(sock, peerAddrs)
+	targetAddr, err := pickResolvableAllowedAddr(sock, peerAddrs, cfg.DenyRemoteCIDRs)
 	if err != nil {
 		return nil, err
 	}
 
 	// Open Initiator's own NAT pinhole before dialing.
-	p.emitPrimeOnce(sock, sub, peerAddrs)
+	p.emitPrimeOnce(sock, sub, peerAddrs, cfg.DenyRemoteCIDRs)
 
 	syncDelay := computeSyncDelay(cfg.SyncDelay.AsDuration(), remoteSync, cfg.PunchTimeout.AsDuration())
 	if err := sleepContext(punchCtx, syncDelay); err != nil {
@@ -944,6 +1028,7 @@ func (p *Plugin) runInitiatorAttach(
 	maxDatagram int,
 	alreadyClaimed bool,
 	initialRemoteSync time.Duration,
+	maxRounds int,
 ) error {
 	if !alreadyClaimed {
 		if !p.tryClaimInitiator(target) {
@@ -960,6 +1045,10 @@ func (p *Plugin) runInitiatorAttach(
 		return contract.ErrClosed
 	}
 
+	if maxRounds <= 0 {
+		return errors.New("discovery.udp_punch: no remaining punch attempts")
+	}
+
 	sock, sub, cleanupSub, err := p.borrowSocketWriter(h, socketID)
 	if err != nil {
 		return err
@@ -967,12 +1056,12 @@ func (p *Plugin) runInitiatorAttach(
 	defer cleanupSub()
 
 	var lastErr error
-	for attempt := 0; attempt <= cfg.MaxRetries; attempt++ {
+	for round := 0; round < maxRounds; round++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		peerAddrs, remoteSync, err := p.exchangeProposalSingle(ctx, h, target, sock, socketID, hintAddrs, attempt+1)
+		peerAddrs, remoteSync, err := p.exchangeProposalSingle(ctx, h, target, sock, socketID, hintAddrs, round+1)
 		if err != nil {
 			lastErr = err
 			if isFatalRejectError(err) {
@@ -985,14 +1074,14 @@ func (p *Plugin) runInitiatorAttach(
 		}
 
 		// Prime Initiator's own NAT pinhole.
-		p.emitPrimeOnce(sock, sub, peerAddrs)
+		p.emitPrimeOnce(sock, sub, peerAddrs, cfg.DenyRemoteCIDRs)
 
 		syncDelay := computeSyncDelay(cfg.SyncDelay.AsDuration(), remoteSync, cfg.PunchTimeout.AsDuration())
 		if err := sleepContext(ctx, syncDelay); err != nil {
 			return err
 		}
 
-		if err := p.dialAndAttachAny(ctx, h, target, sock, peerAddrs, socketID, maxDatagram); err == nil {
+		if err := p.dialAndAttachAny(ctx, h, target, sock, peerAddrs, cfg.DenyRemoteCIDRs, socketID, maxDatagram); err == nil {
 			return nil
 		} else {
 			lastErr = err
@@ -1027,21 +1116,21 @@ func (p *Plugin) initiatorDialAndAttach(
 	defer cleanupSub()
 
 	// Attempt 0: Responder already proposed and will prime on receiving our punch_ready.
-	p.emitPrimeOnce(sock, sub, initialPeerAddrs)
+	p.emitPrimeOnce(sock, sub, initialPeerAddrs, cfg.DenyRemoteCIDRs)
 
 	syncDelay := computeSyncDelay(cfg.SyncDelay.AsDuration(), remoteSync, cfg.PunchTimeout.AsDuration())
 	if err := sleepContext(ctx, syncDelay); err != nil {
 		return err
 	}
 
-	if err := p.dialAndAttachAny(ctx, h, target, sock, initialPeerAddrs, socketID, maxDatagram); err == nil {
+	if err := p.dialAndAttachAny(ctx, h, target, sock, initialPeerAddrs, cfg.DenyRemoteCIDRs, socketID, maxDatagram); err == nil {
 		return nil
-	} else if cfg.MaxRetries == 0 || ctx.Err() != nil {
+	} else if cfg.MaxRetries <= 0 || ctx.Err() != nil {
 		return err
 	}
 
-	// Retry rounds: send fresh punch_propose so Responder emits fresh PRIME bursts.
-	return p.runInitiatorAttach(ctx, target, initialPeerAddrs, socketID, maxDatagram, true, remoteSync)
+	// Retry rounds: at most cfg.MaxRetries additional attempts (total attempts = MaxRetries + 1).
+	return p.runInitiatorAttach(ctx, target, initialPeerAddrs, socketID, maxDatagram, true, remoteSync, cfg.MaxRetries)
 }
 
 func (p *Plugin) dialAndAttachAny(
@@ -1050,6 +1139,7 @@ func (p *Plugin) dialAndAttachAny(
 	target model.NodeID,
 	sock contract.SharedPacketSocket,
 	peerAddrs []string,
+	deny schema.CIDRList,
 	socketID string,
 	maxDatagram int,
 ) error {
@@ -1065,23 +1155,25 @@ func (p *Plugin) dialAndAttachAny(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := sock.ResolveAddr(endpointForHostPort(addr)); err != nil {
-			lastErr = err
-			continue
-		}
-		link, err := p.dialTransportUDP(ctx, h, target, addr, socketID, maxDatagram)
+		dst, dialAddr, err := resolveAllowedAddr(sock, addr, deny)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		candID := derivePunchLinkCandidateID(target, socketID, addr)
+		_ = dst
+		link, err := p.dialTransportUDP(ctx, h, target, dialAddr, socketID, maxDatagram)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		candID := derivePunchLinkCandidateID(target, socketID, dialAddr)
 		if err := h.AttachDynamicOutbound(ctx, target, candID, link); err != nil {
 			_ = link.Close()
 			lastErr = err
 			p.logDebug("udp hole punch AttachDynamicOutbound attempt failed",
 				"peer", target,
 				"socket_id", socketID,
-				"target_addr", addr,
+				"target_addr", dialAddr,
 				"err", err,
 			)
 			continue
@@ -1089,13 +1181,13 @@ func (p *Plugin) dialAndAttachAny(
 		p.logInfo("udp hole punch succeeded and bound direct UDP link",
 			"peer", target,
 			"socket_id", socketID,
-			"target_addr", addr,
+			"target_addr", dialAddr,
 			"plugin_id", instID,
 		)
 		return nil
 	}
 	if lastErr == nil {
-		lastErr = errors.New("discovery.udp_punch: no resolvable peer UDP addresses")
+		lastErr = errors.New("discovery.udp_punch: no resolvable allowed peer UDP addresses")
 	}
 	return lastErr
 }
@@ -1129,9 +1221,9 @@ func (p *Plugin) runResponderTrigger(
 	}
 
 	// If peer addresses are already known (e.g. from Candidate.Spec), start opening pinhole immediately.
-	knownPeerAddrs := p.gatherPeerAddresses(h, target, hintAddrs)
+	knownPeerAddrs := p.gatherPeerAddresses(h, target, cfg.DenyRemoteCIDRs, hintAddrs)
 	if len(knownPeerAddrs) > 0 {
-		p.emitPrimeOnce(sock, sub, knownPeerAddrs)
+		p.emitPrimeOnce(sock, sub, knownPeerAddrs, cfg.DenyRemoteCIDRs)
 	}
 
 	peerAddrs, _, err := p.exchangeProposal(ctx, h, target, sock, socketID, hintAddrs)
@@ -1141,7 +1233,7 @@ func (p *Plugin) runResponderTrigger(
 
 	// Emit full PRIME burst to Initiator's addresses to open/keep Responder's NAT pinhole open.
 	if len(peerAddrs) > 0 {
-		p.emitPrimeBurst(ctx, sock, sub, peerAddrs, cfg.PrimeBurstCount, cfg.PrimeBurstInterval.AsDuration(), false)
+		p.emitPrimeBurst(ctx, sock, sub, peerAddrs, cfg.DenyRemoteCIDRs, cfg.PrimeBurstCount, cfg.PrimeBurstInterval.AsDuration(), false)
 	}
 
 	if !waitForLink {
@@ -1273,9 +1365,9 @@ func (p *Plugin) exchangeProposalSingle(
 			}
 			return nil, 0, &punchRejectError{code: resp.code}
 		}
-		merged := p.gatherPeerAddresses(h, target, resp.addresses, hintAddrs)
+		merged := p.gatherPeerAddresses(h, target, cfg.DenyRemoteCIDRs, resp.addresses, hintAddrs)
 		if len(merged) == 0 {
-			return nil, 0, errors.New("discovery.udp_punch: peer reported no usable UDP addresses")
+			return nil, 0, errors.New("discovery.udp_punch: peer reported no allowed usable UDP addresses")
 		}
 		return merged, time.Duration(max(resp.syncDelayMs, 0)) * time.Millisecond, nil
 	case <-timer.C:
@@ -1316,13 +1408,14 @@ func (p *Plugin) borrowSocketWriter(h contract.NetworkHost, socketID string) (co
 	return sock, sub, func() { _ = sub.Close() }, nil
 }
 
-func (p *Plugin) emitPrimeOnce(sock contract.SharedPacketSocket, writer packetSocketWriter, addrs []string) {
+func (p *Plugin) emitPrimeOnce(sock contract.SharedPacketSocket, writer packetSocketWriter, addrs []string, deny schema.CIDRList) {
 	if sock == nil || writer == nil || len(addrs) == 0 {
 		return
 	}
 	for _, addr := range addrs {
-		dst, err := sock.ResolveAddr(endpointForHostPort(addr))
+		dst, _, err := resolveAllowedAddr(sock, addr, deny)
 		if err != nil {
+			p.logDebug("skipping PRIME to disallowed or unresolvable address", "remote", addr, "err", err)
 			continue
 		}
 		pkt, err := BuildPrimePacket()
@@ -1338,6 +1431,7 @@ func (p *Plugin) emitPrimeBurst(
 	sock contract.SharedPacketSocket,
 	writer packetSocketWriter,
 	addrs []string,
+	deny schema.CIDRList,
 	count int,
 	interval time.Duration,
 	leadDelay bool,
@@ -1347,8 +1441,10 @@ func (p *Plugin) emitPrimeBurst(
 	}
 	resolved := make([]contract.PacketAddr, 0, len(addrs))
 	for _, addr := range addrs {
-		if dst, err := sock.ResolveAddr(endpointForHostPort(addr)); err == nil {
+		if dst, _, err := resolveAllowedAddr(sock, addr, deny); err == nil {
 			resolved = append(resolved, dst)
+		} else {
+			p.logDebug("skipping PRIME burst target: disallowed or unresolvable", "remote", addr, "err", err)
 		}
 	}
 	if len(resolved) == 0 {
@@ -1489,6 +1585,22 @@ func (p *Plugin) releaseInitiator(peer model.NodeID) {
 	p.coordMu.Unlock()
 }
 
+func (p *Plugin) tryClaimResponder(peer model.NodeID) bool {
+	p.coordMu.Lock()
+	defer p.coordMu.Unlock()
+	if p.activeResponder[peer] {
+		return false
+	}
+	p.activeResponder[peer] = true
+	return true
+}
+
+func (p *Plugin) releaseResponder(peer model.NodeID) {
+	p.coordMu.Lock()
+	delete(p.activeResponder, peer)
+	p.coordMu.Unlock()
+}
+
 func (p *Plugin) withPunchDeadline(parent, runCtx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
@@ -1555,17 +1667,54 @@ func hasActiveDirectUDPLink(h contract.NetworkHost, peer model.NodeID) bool {
 	return false
 }
 
-func pickResolvableAddr(sock contract.SharedPacketSocket, addrs []string) (string, error) {
+func resolveAllowedAddr(sock contract.SharedPacketSocket, rawAddr string, deny schema.CIDRList) (contract.PacketAddr, string, error) {
+	norm, ok := normalizeUDPEndpoint(rawAddr)
+	if !ok {
+		return nil, "", fmt.Errorf("discovery.udp_punch: disallowed UDP endpoint %q", rawAddr)
+	}
+	if ap, err := netip.ParseAddrPort(norm); err == nil {
+		if isDeniedRemoteIP(ap.Addr(), deny) {
+			return nil, "", fmt.Errorf("discovery.udp_punch: remote endpoint %q blocked by deny_remote_cidrs", norm)
+		}
+	}
+	dst, err := sock.ResolveAddr(endpointForHostPort(norm))
+	if err != nil {
+		return nil, "", err
+	}
+	if dst == nil {
+		return nil, "", fmt.Errorf("discovery.udp_punch: resolved nil PacketAddr for %q", norm)
+	}
+	ep := dst.Endpoint()
+	if ip, ok := ep.TryAddr(); ok {
+		if isDeniedRemoteIP(ip, deny) {
+			return nil, "", fmt.Errorf("discovery.udp_punch: resolved remote endpoint %q (%s) blocked by deny_remote_cidrs", norm, ip)
+		}
+	} else if ap, err := netip.ParseAddrPort(ep.Value); err == nil {
+		if isDeniedRemoteIP(ap.Addr(), deny) {
+			return nil, "", fmt.Errorf("discovery.udp_punch: resolved remote endpoint %q (%s) blocked by deny_remote_cidrs", norm, ap.Addr())
+		}
+	} else if ip, err := netip.ParseAddr(ep.Value); err == nil {
+		if isDeniedRemoteIP(ip, deny) {
+			return nil, "", fmt.Errorf("discovery.udp_punch: resolved remote endpoint %q (%s) blocked by deny_remote_cidrs", norm, ip)
+		}
+	}
+	if ap, ok := ep.TryAddrPort(); ok && ap.Port() != 0 && !isDisallowedStaticIP(ap.Addr()) {
+		return dst, netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String(), nil
+	}
+	return dst, norm, nil
+}
+
+func pickResolvableAllowedAddr(sock contract.SharedPacketSocket, addrs []string, deny schema.CIDRList) (string, error) {
 	var lastErr error
 	for _, addr := range addrs {
-		if _, err := sock.ResolveAddr(endpointForHostPort(addr)); err == nil {
-			return addr, nil
+		if _, dialAddr, err := resolveAllowedAddr(sock, addr, deny); err == nil {
+			return dialAddr, nil
 		} else {
 			lastErr = err
 		}
 	}
 	if lastErr == nil {
-		lastErr = errors.New("discovery.udp_punch: no candidate UDP addresses available")
+		lastErr = errors.New("discovery.udp_punch: no allowed candidate UDP addresses available")
 	}
 	return "", lastErr
 }

@@ -326,6 +326,12 @@ func TestSTUNSchemaDefaultsAndValidation(t *testing.T) {
 		{"empty servers", func(c *stun.Config) { c.Servers = nil }},
 		{"bad server hostport", func(c *stun.Config) { c.Servers = []string{"not-a-hostport"} }},
 		{"zero server port", func(c *stun.Config) { c.Servers = []string{"127.0.0.1:0"} }},
+		{"unspecified IPv4 server", func(c *stun.Config) { c.Servers = []string{"0.0.0.0:3478"} }},
+		{"0.0.0.0/8 server", func(c *stun.Config) { c.Servers = []string{"0.1.2.3:3478"} }},
+		{"unspecified IPv6 server", func(c *stun.Config) { c.Servers = []string{"[::]:3478"} }},
+		{"multicast IPv4 server", func(c *stun.Config) { c.Servers = []string{"224.0.0.1:3478"} }},
+		{"multicast IPv6 server", func(c *stun.Config) { c.Servers = []string{"[ff02::1]:3478"} }},
+		{"zoned IPv6 server", func(c *stun.Config) { c.Servers = []string{"[fe80::1%eth0]:3478"} }},
 		{"non-positive refresh", func(c *stun.Config) { c.RefreshInterval = 0 }},
 		{"non-positive timeout", func(c *stun.Config) { c.RequestTimeout = -1 }},
 		{"negative retries", func(c *stun.Config) { c.MaxRetries = -1 }},
@@ -485,6 +491,40 @@ func TestSTUNProtocolCodec_IPv4IPv6XORAndMappedAndErrors(t *testing.T) {
 	var srvErr *stun.ServerError
 	if !errors.As(err, &srvErr) || srvErr.Code != 420 || srvErr.Reason != "Unknown Attribute" {
 		t.Fatalf("unexpected STUN ServerError: %v", err)
+	}
+
+	// Non-routable / multicast / 0.0.0.0/8 mapped addresses must be rejected by ParseBindingResponse.
+	badMappedAddrs := []netip.AddrPort{
+		netip.MustParseAddrPort("0.0.0.0:3478"),
+		netip.MustParseAddrPort("0.1.2.3:3478"),
+		netip.MustParseAddrPort("224.0.0.1:3478"),
+		netip.MustParseAddrPort("[::]:3478"),
+		netip.MustParseAddrPort("[ff02::1]:3478"),
+	}
+	for _, badAddr := range badMappedAddrs {
+		for _, useXOR := range []bool{true, false} {
+			resp, err := stun.BuildBindingSuccessResponse(txID, badAddr, useXOR)
+			if err != nil {
+				t.Fatalf("BuildBindingSuccessResponse(%s, xor=%v): %v", badAddr, useXOR, err)
+			}
+			if _, err := stun.ParseBindingResponse(resp, txID); !errors.Is(err, stun.ErrNoMappedAddress) {
+				t.Fatalf("expected ErrNoMappedAddress for %s (xor=%v), got %v", badAddr, useXOR, err)
+			}
+		}
+	}
+	// Port 0 must be rejected by both encoder and parser.
+	if _, err := stun.BuildBindingSuccessResponse(txID, netip.MustParseAddrPort("203.0.113.1:0"), true); err == nil {
+		t.Fatal("expected BuildBindingSuccessResponse to reject port 0")
+	}
+	zeroPortPkt, err := stun.BuildBindingSuccessResponse(txID, netip.MustParseAddrPort("203.0.113.1:3478"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Zero the 2-byte MAPPED-ADDRESS port field (header 20 + attr hdr 4 + reserved/family 2 = offset 26..27).
+	zeroPortPkt[26] = 0
+	zeroPortPkt[27] = 0
+	if _, err := stun.ParseBindingResponse(zeroPortPkt, txID); !errors.Is(err, stun.ErrNoMappedAddress) {
+		t.Fatalf("expected ErrNoMappedAddress for crafted port-0 response, got %v", err)
 	}
 
 	// Non-STUN transport.udp packet must not match IsSTUNResponseHeader.

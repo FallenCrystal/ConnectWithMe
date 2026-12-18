@@ -205,11 +205,29 @@ func ParseBindingResponse(pkt []byte, expectedTxID [TransactionIDSize]byte) (net
 		return netip.AddrPort{}, ErrNoMappedAddress
 	}
 
-	norm := netip.AddrPortFrom(chosen.Addr().Unmap(), chosen.Port())
-	if !norm.IsValid() || norm.Port() == 0 || norm.Addr().IsUnspecified() {
+	norm := netip.AddrPortFrom(chosen.Addr().Unmap().WithZone(""), chosen.Port())
+	if !isUsableMappedAddr(norm) {
 		return netip.AddrPort{}, ErrNoMappedAddress
 	}
 	return norm, nil
+}
+
+func isUsableMappedAddr(ap netip.AddrPort) bool {
+	if !ap.IsValid() || ap.Port() == 0 {
+		return false
+	}
+	ip := ap.Addr()
+	if ip.Zone() != "" {
+		return false
+	}
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if ip.Is4() && ip.As4()[0] == 0 {
+		return false
+	}
+	return true
 }
 
 // BuildBindingSuccessResponse encodes an RFC 5389 Binding Success Response containing

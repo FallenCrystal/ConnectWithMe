@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -111,6 +112,15 @@ func validateHostPort(addr string) error {
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port <= 0 || port > 65535 {
 		return fmt.Errorf("invalid port in %q", addr)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" {
+			return fmt.Errorf("zoned IP address %q is not allowed", addr)
+		}
+		unmapped := ip.Unmap()
+		if unmapped.IsUnspecified() || unmapped.IsMulticast() || (unmapped.Is4() && unmapped.As4()[0] == 0) {
+			return fmt.Errorf("non-routable IP address %q is not allowed", addr)
+		}
 	}
 	return nil
 }

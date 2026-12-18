@@ -33,8 +33,31 @@ const (
 	defaultPriority           = 70
 	defaultCostWeight         = 100
 	maxSignaledAddresses      = 8
+	maxConcurrentProposals    = 32
 	primeWriteSubPriority     = -1000
 )
+
+// DefaultDenyRemoteCIDRs returns the authoritative 02 §3.4 remote address blocklist
+// (loopback, 0.0.0.0/8, link-local, and multicast ranges) applied to remote/signaled punch targets.
+func DefaultDenyRemoteCIDRs() schema.CIDRList {
+	raw := []string{
+		"127.0.0.0/8",
+		"::1/128",
+		"0.0.0.0/8",
+		"169.254.0.0/16",
+		"fe80::/10",
+		"224.0.0.0/4",
+		"ff00::/8",
+	}
+	out := make(schema.CIDRList, 0, len(raw))
+	for _, s := range raw {
+		c, err := schema.ParseCIDR(s)
+		if err == nil {
+			out = append(out, c)
+		}
+	}
+	return out
+}
 
 // Config configures discovery.udp_punch.
 type Config struct {
@@ -42,6 +65,7 @@ type Config struct {
 	EnablePunch        bool                 `json:"enable_punch,omitempty" jsonschema:"default=true,description=是否启用双向协调 UDP 打洞"`
 	PublishCandidate   bool                 `json:"publish_candidate,omitempty" jsonschema:"default=true,description=是否基于本套接字已知的外部 UDP 端点自动发布 discovery.udp_punch 候选"`
 	AnnounceAddresses  []string             `json:"announce_addresses,omitempty" jsonschema:"description=可选：手动声明用于打洞协商的本机外部 UDP host:port 地址列表"`
+	DenyRemoteCIDRs    schema.CIDRList      `json:"deny_remote_cidrs,omitempty" jsonschema:"description=拒绝发送 PRIME 包或拨号的对端远程地址网段列表（默认按 02 §3.4 拒绝回环、链路本地、组播与未指定地址；显式设为空数组可允许本地测试）"`
 	MaxRetries         int                  `json:"max_retries,omitempty" jsonschema:"default=3,minimum=0,maximum=10,description=打洞协商与建连的最大重试次数"`
 	PrimeBurstCount    int                  `json:"prime_burst_count,omitempty" jsonschema:"default=5,minimum=1,maximum=32,description=每轮打洞向对端发送的 PRIME 预热包数量"`
 	PrimeBurstInterval schema.Duration      `json:"prime_burst_interval,omitempty" jsonschema:"default=50ms,description=相邻 PRIME 预热包之间的发送间隔"`
@@ -60,6 +84,7 @@ func DefaultConfig() *Config {
 	return &Config{
 		EnablePunch:        true,
 		PublishCandidate:   true,
+		DenyRemoteCIDRs:    DefaultDenyRemoteCIDRs(),
 		MaxRetries:         defaultMaxRetries,
 		PrimeBurstCount:    defaultPrimeBurstCount,
 		PrimeBurstInterval: schema.Duration(defaultPrimeBurstInterval),
@@ -84,6 +109,11 @@ func (c *Config) Validate() error {
 	for i, addr := range c.AnnounceAddresses {
 		if err := validateUDPEndpoint(addr); err != nil {
 			return fmt.Errorf("discovery.udp_punch: announce_addresses[%d]: %w", i, err)
+		}
+	}
+	for i, cidr := range c.DenyRemoteCIDRs {
+		if !cidr.IsValid() {
+			return fmt.Errorf("discovery.udp_punch: deny_remote_cidrs[%d] is invalid", i)
 		}
 	}
 	if c.MaxRetries < 0 || c.MaxRetries > 10 {
@@ -210,6 +240,32 @@ func (o *LocalOptions) ReferencedSockets() []string {
 	return []string{o.Socket}
 }
 
+func isDisallowedStaticIP(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return true
+	}
+	unmapped := ip.Unmap()
+	if !unmapped.IsValid() || unmapped.IsUnspecified() || unmapped.IsMulticast() {
+		return true
+	}
+	// Reject entire 0.0.0.0/8 ("this network") block.
+	if unmapped.Is4() && unmapped.As4()[0] == 0 {
+		return true
+	}
+	return false
+}
+
+func isDeniedRemoteIP(ip netip.Addr, deny schema.CIDRList) bool {
+	if isDisallowedStaticIP(ip) {
+		return true
+	}
+	if len(deny) == 0 {
+		return false
+	}
+	norm := ip.Unmap().WithZone("")
+	return deny.Contains(norm)
+}
+
 func validateUDPEndpoint(addr string) error {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil || strings.TrimSpace(host) == "" {
@@ -220,8 +276,8 @@ func validateUDPEndpoint(addr string) error {
 		return fmt.Errorf("invalid UDP port in %q", addr)
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if ip.Unmap().IsUnspecified() {
-			return fmt.Errorf("unspecified IP address %q is not dialable", addr)
+		if isDisallowedStaticIP(ip) {
+			return fmt.Errorf("disallowed UDP IP address %q", addr)
 		}
 	}
 	return nil
@@ -232,13 +288,33 @@ func normalizeUDPEndpoint(addr string) (string, bool) {
 		return "", false
 	}
 	if ap, err := netip.ParseAddrPort(addr); err == nil {
+		if ap.Addr().Zone() != "" {
+			return "", false
+		}
 		norm := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-		if !norm.IsValid() || norm.Port() == 0 || norm.Addr().IsUnspecified() {
+		if !norm.IsValid() || norm.Port() == 0 || isDisallowedStaticIP(norm.Addr()) {
 			return "", false
 		}
 		return norm.String(), true
 	}
 	return addr, true
+}
+
+func filterRemoteAddresses(addrs []string, deny schema.CIDRList) []string {
+	var out []string
+	for _, raw := range addrs {
+		norm, ok := normalizeUDPEndpoint(raw)
+		if !ok {
+			continue
+		}
+		if ap, err := netip.ParseAddrPort(norm); err == nil {
+			if isDeniedRemoteIP(ap.Addr(), deny) {
+				continue
+			}
+		}
+		out = appendUniqueValidAddr(out, norm)
+	}
+	return out
 }
 
 func appendUniqueValidAddr(list []string, raw string) []string {
