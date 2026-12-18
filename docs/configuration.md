@@ -54,7 +54,7 @@ ConnectWithMe 使用 **JSONC**（支持 `//`、`/* */` 注释与尾逗号）作�
 | `CIDR` | `#/$defs/common.CIDR` | `"127.0.0.0/8"`、`"::1/128"` | IPv4/IPv6 CIDR 前缀 |
 | `CIDRList` | `#/$defs/common.CIDRList` | `["127.0.0.0/8", "::1/128"]` | CIDR 字符串数组 |
 | `SecretString` | `#/$defs/common.SecretString` | `"my-password"` | 日志与默认 `--print-resolved` 输出中自动脱敏为 `"[REDACTED]"` |
-| `FilePath` | `#/$defs/common.FilePath` | `"./keys/node.cwmkey"` | 带 `"format": "cwm-file-path"`；相对路径**以顶层 profile 文件所在目录为基准**解析；`cwm bundle` 会自动收集并改写路径 |
+| `FilePath` | `#/$defs/common.FilePath` | `"./keys/node.cwmkey"` | 带 `"format": "cwm-file-path"`；相对路径**以顶层 profile 文件所在目录为基准**解析；`cwm bundle` 自动收集并改写路径；`runtime.reload.watch` 自动追踪其内容变更（覆盖密钥、TLS 证书、`authorized_peers_file`、`wintun_dll`、外部进程二进制 `command` 与 WASM 模块 `wasm_file`） |
 
 ---
 
@@ -112,13 +112,14 @@ flowchart LR
 
 ### 阶段 7：`semantic`（交叉引用与静态语义校验）
 - 校验网络 `id` 与各按 `id` 合并数组内的 `id` 唯一性。
-- 校验所有跨项引用是否存在：`default_outbound`、`packet_sockets[].outbound`、`local_options.outbound`、`local_options.socket`、`transport.udp` 入站的 `socket`。
-- 校验插件类别与挂载槽位匹配、装饰器与传输的 `LinkKinds`（流式 vs 数据报）兼容性、`decorator.tls` 的 `server`/`client` 方向匹配。
+- 校验所有跨项引用是否存在：`default_outbound`、`packet_sockets[].outbound`、`local_options.outbound`、`local_options.socket`、`transport.udp` 入站以及 `discovery.stun` / `discovery.udp_punch` 引用的 `socket`（通过 `SocketRefProvider`）。
+- 校验 `runtime.reload` 参数下界约束：`watch_interval >= 200ms`、`debounce >= 50ms`。
+- 校验插件类别与挂载槽位匹配、装饰器与传输的 `LinkKinds`（流式 vs 数据报）兼容性、`decorator.tls` 及 `decorator.{external_process,wasm}` 的 `inbound`/`outbound` 方向匹配（通过 `DirectionConstraint`）。
 - 校验可靠链路容量约束（例如 `transport.ws` 的 `max_message_bytes >= mux.max_stream_frame_payload + 41`）。
 - 校验每个 `bootstrap_candidates[].handler_type` 与 `discovery.static` 内嵌候选的 `spec` 合法性。
 - 校验 outbound 能力匹配（拨号需支持 `Stream`，共享套接字需支持 `Packet`）。
-- 检查是否启用了需要系统特权的插件（权限不足时以退出码 `3` 退出）。
-- **路径来源警告**：若相对 `FilePath` 定义在被 `extends` 继承的模板中而非顶层 profile，会发出 warning 提醒确认基准目录。
+- 检查是否启用了声明 `RequiresPrivilege: true` 的插件（如 `service.tun`）：**仅当 profile 实际启用该插件时**才检查当前进程权限，权限不足时以退出码 `3` 退出；仅编译进二进制但未启用时不要求特权。
+- **路径来源追踪与警告**：`LoadResult.CollectFilePaths()` 遍历全部已启用网络中的插件与连接器结构体（涵盖 `auth`、`mux`、`path_policy`、`outbounds`、`inbounds.transport`、`inbounds.decorators`、`upstreams`、`dial_profiles`、`discovery`、`services`、`services[].codecs`），收集所有非空 `schema.FilePath` 字段（自动排除 `runtime.log_file.path`），供 `cwm bundle` 打包及 `LoadResult.WatchFiles()` 热重载文件监听使用。若相对 `FilePath` 定义在被 `extends` 继承的模板中而非顶层 profile，会发出 warning 提醒确认基准目录。
 
 ---
 
@@ -174,13 +175,32 @@ flowchart LR
       "max_files": 5            // 保留历史文件数（默认 5）
     },
     "admin_ipc": {
-      "enabled": true           // 本机只读状态 HTTP IPC（默认 true）
+      "enabled": true           // 本机认证状态与热重载 HTTP IPC（默认 true）
     },
-    "shutdown_timeout": "5s"    // 优雅关停总超时（默认 5s）
+    "shutdown_timeout": "5s",   // 优雅关停总超时（默认 5s）
+    "reload": {
+      "watch": false,           // 是否启用纯 Go SHA-256 轮询式配置文件监听热重载（默认 false）
+      "watch_interval": "2s",   // 配置文件与引用资产轮询间隔（默认 2s，最小 200ms）
+      "debounce": "500ms"       // 检测到变更后的防抖等待窗口（默认 500ms，最小 50ms）
+    }
   },
   "networks": [ /* 至少 1 个 NetworkConfig */ ]
 }
 ```
+
+#### `runtime.reload` 与 `FilePath` 监听资产追踪
+
+| 字段 | 类型 | 默认值 | 取值约束 | 说明 |
+| :--- | :--- | :---: | :---: | :--- |
+| `runtime.reload.watch` | `bool` | `false` | — | 开启后由微内核 `ConfigWatcher` 后台轮询配置文件及引用资产的 SHA-256 摘要，变更稳定后自动触发热重载 |
+| `runtime.reload.watch_interval` | `Duration` | `2s` | `>= 200ms` | 文件轮询检查周期（Stage 7 校验下限） |
+| `runtime.reload.debounce` | `Duration` | `500ms` | `>= 50ms` | 检测到内容哈希变化后的防抖稳定窗口，期间再次变更会重置计时 |
+
+`LoadResult.WatchFiles()` 自动归并以下两类本地路径（排序去重，自动剔除 `runtime.log_file.path` 与 `builtin:*`）：
+1. **配置加载链（`LoadedFiles`）**：顶层 `--profile` 文件、全部本地 `extends` 模板文件以及 `--param-file` 参数文件；
+2. **全部插件 `schema.FilePath` 资产（`CollectFilePaths`）**：包括 `auth.noise` 的 `key_file` 与 `authorized_peers_file`、`decorator.tls` 的 `cert_file` 与 `key_file`、`service.tun` 的 `wintun_dll`、外部进程 Bridge（`{codec,decorator,service}.external_process`）的 `command` 可执行文件，以及 WebAssembly Bridge（`{codec,decorator,service}.wasm`）的 `wasm_file` 模块文件。
+
+因此，无论是编辑 `authorized_peers_file` 吊销对端、轮换 TLS 证书，还是更新编译后的 `.wasm` / 外部插件二进制，只要开启 `runtime.reload.watch`（或执行 `cwm reload` / 发送 `SIGHUP`），均可自动触发安全热重载；同时 `cwm bundle` 也会基于同一套 `CollectFilePaths()` 自动将 Bridge 可执行文件、`.wasm` 模块与 `wintun.dll` 一并收集进发放包并改写为包内相对路径。
 
 ### 5.2 `networks[]` 与多网络隔离
 
@@ -197,7 +217,7 @@ flowchart LR
 | `path_policy` | 否 | 省略时自动物化为 `path.quality_hysteresis` |
 | `outbounds` | 否 | 省略时自动物化为 `[{"id":"direct","type":"outbound.direct"}]` |
 | `default_outbound` | 否 | 省略时取 `outbounds[0].id` |
-| `packet_sockets` | 否 | 共享数据报套接字列表（供 `transport.udp` 及未来打洞插件共用同一端口） |
+| `packet_sockets` | 否 | 共享数据报套接字列表（供 `transport.udp`、`discovery.stun`、`discovery.udp_punch` 共用同一端口） |
 | `inbounds` | 否 | 入站监听列表（配置即接受对端或 P2P 接入） |
 | `upstreams` | 否 | 主动连接的上游锚点列表（`target_node` 省略且 `auth.noise` 仅有一个 `trusted_hosts` 时自动选中） |
 | `connection` | 否 | 连接管理器调度与远端候选安全策略 |

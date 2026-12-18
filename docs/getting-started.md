@@ -9,7 +9,7 @@
 ConnectWithMe 采用纯 Go 实现，强制禁用 CGO（`CGO_ENABLED=0`），不依赖系统 C 库或特权驱动，单文件即可运行。
 
 - **Go 工具链**：Go 1.24+（仓库 `go.mod` 当前声明 `go 1.26.0`）
-- **运行权限**：标准插件集无需管理员或 Root 权限
+- **运行权限**：默认 32 个标准插件均**无需管理员或 Root 权限**；仅当 profile **显式启用**需要系统特权的 L3 虚拟网卡插件 `service.tun`（声明 `RequiresPrivilege: true`）时，配置阶段 7 才会校验特权，若权限不足则以退出码 **`3`** 退出并提示以管理员/Root 权限运行（未启用 `service.tun` 时完全免提权）。
 
 ### 构建当前平台二进制
 
@@ -109,10 +109,11 @@ mkdir -p workspace/keys
   --publish "room-*"
 ```
 
-如需吊销某成员访问权限，运行 `revoke`（会将对应条目的 `disabled` 置为 `true`，重启/重新加载后立即拒绝其新连接）：
+如需吊销某成员访问权限，运行 `revoke`（会将对应条目的 `disabled` 置为 `true`），随后执行 `cwm reload`（或发送 `SIGHUP` / 开启 `runtime.reload.watch`）即可在不重启房主、不中断其他成员连接的前提下于 1 秒内即时踢出该成员并更新名册：
 
 ```bash
 ./cwm tool auth.noise revoke --profile workspace/host.jsonc --name "Alice"
+./cwm reload
 ```
 
 ### 步骤 4：静态校验配置与预演启动
@@ -270,8 +271,20 @@ dist/Alice/
 
 ---
 
+## 6. 进阶扩展能力提示（Phase 6）
+
+在基础组网跑通后，可按需在配置中启用 Phase 6 内置扩展插件，全部通过标准 JSONC 配置驱动，无需改动内核：
+
+- **NAT 穿透直连**：在 `discovery[]` 中组合 `discovery.stun`（经共享 UDP 套接字或 SOCKS5 `UDP ASSOCIATE` 探测反射地址）与 `discovery.udp_punch`（双向协调 `PRIME` 预热打洞），实现两端 NAT 后自动从锚点中继升级为直连。
+- **动态端口服务与局域网发现**：房主端使用 `service.dynamic_probe` 自动扫描并发布随机端口服务，客户端使用 `service.lan_beacon` 自动动态绑定本地端口并发送 UDP 局域网广播/组播发现信标。
+- **L3 虚拟网卡组网**：启用 `service.tun` 在节点间承载 IPv4/IPv6 流量（支持 `auto_subnet` 按 `NodeID` 确定性派生私网 IP 与源 IP 防伪造校验）。注意：启用 `service.tun` 需要管理员/Root 权限（权限不足时 Stage 7 返回退出码 `3`），Windows 上还需准备 `wintun.dll`（可通过 `wintun_dll` 字段指定并由 `cwm bundle` 自动打包）。
+- **外部进程与 WASM 插件**：使用 `{codec,decorator,service}.external_process` 或 `{codec,decorator,service}.wasm` 挂载任意语言编写的扩展。
+
+---
+
 ## 下一步
 
-- 深入学习 JSONC 继承、参数插值与安全策略：[Config-as-Code 配置指南](configuration.md)
-- 查阅全部 22 个内置插件的配置参数：[内置标准插件参考](plugins.md)
-- 掌握诊断输出、Admin IPC 与常见故障排查：[CLI、本地 IPC 与运维排障](cli-and-operations.md)
+- 深入学习 JSONC 继承、参数插值、`runtime.reload` 热重载监听与安全策略：[Config-as-Code 配置指南](configuration.md)
+- 查阅全部 33 个内置插件的配置参数：[内置标准插件参考](plugins.md)
+- 掌握 `cwm reload` 热重载、诊断输出、Admin IPC、结构化 `slog` 脱敏与排障：[CLI、本地 IPC 与运维排障](cli-and-operations.md)
+- 查看 Phase 6 完整工程规范：[07 - Phase 6 扩展能力、插件人机工程、配置热重载与结构化日志规范](blueprint/07-phase6-extensions-and-hardening.md)
