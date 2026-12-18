@@ -1,6 +1,12 @@
 // Package standard registers all built-in standard ConnectWithMe plugins via blank imports.
 // External binaries extending ConnectWithMe can blank-import this package instead of
 // maintaining a manual list of individual plugin imports.
+//
+// Optional heavy or privileged plugins are registered in build-tag-guarded files and can
+// be excluded individually to produce a lean client binary:
+//   - -tags cwm_no_wasm    excludes plugins/bridge/wasm (drops wazero)
+//   - -tags cwm_no_process excludes plugins/bridge/process
+//   - -tags cwm_no_tun     excludes plugins/service/tun
 package standard
 
 import (
@@ -40,14 +46,9 @@ import (
 	_ "ConnectWithMe/plugins/codec/framedelimiter"
 	_ "ConnectWithMe/plugins/codec/passthrough"
 
-	// Standard service plugins (tcpforward registers 2 specs, udpforward registers 2 specs)
+	// Standard unprivileged service plugins (tcpforward registers 2 specs, udpforward registers 2 specs)
 	_ "ConnectWithMe/plugins/service/dynprobe"
 	_ "ConnectWithMe/plugins/service/lanbeacon"
 	_ "ConnectWithMe/plugins/service/tcpforward"
-	_ "ConnectWithMe/plugins/service/tun"
 	_ "ConnectWithMe/plugins/service/udpforward"
-
-	// Standard bridge plugins (process registers 3 specs, wasm registers 3 specs)
-	_ "ConnectWithMe/plugins/bridge/process"
-	_ "ConnectWithMe/plugins/bridge/wasm"
 )

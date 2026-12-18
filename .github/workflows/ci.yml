@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go vet ./...
+
+      - name: Test pure-Go (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go test ./...
+
+      - name: Test with race detector
+        run: go test -race ./...
+
+      - name: Test lean build tags (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go test -tags cwm_no_wasm,cwm_no_process,cwm_no_tun ./plugins/standard/...
+
+  build-matrix:
+    name: Cross-compile (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ""
+          - goos: linux
+            goarch: arm64
+            ext: ""
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+          - goos: windows
+            goarch: arm64
+            ext: ".exe"
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build full binary (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          mkdir -p dist
+          go build -trimpath -o "dist/cwm-${GOOS}-${GOARCH}${EXT}" ./cmd/cwm
+        shell: bash
+
+      - name: Build lean binary (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          mkdir -p dist
+          go build -trimpath -tags cwm_no_wasm,cwm_no_process,cwm_no_tun -o "dist/cwm-lean-${GOOS}-${GOARCH}${EXT}" ./cmd/cwm
+          if go list -deps -tags cwm_no_wasm,cwm_no_process,cwm_no_tun ./cmd/cwm | grep -q 'github.com/tetratelabs/wazero'; then
+            echo "ERROR: lean build still pulls wazero!" >&2
+            exit 1
+          fi
+        shell: bash

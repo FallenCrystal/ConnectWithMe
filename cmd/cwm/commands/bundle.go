@@ -168,12 +168,22 @@ func newBundleCmd(opts *rootOptions) *cobra.Command {
 			}
 
 			// Step 5: Maintain shared reserved/allocated bundle filename set.
+			hasWindows := hasPlatformOS(platforms, "windows")
+			hasDarwin := hasPlatformOS(platforms, "darwin")
+			hasLinux := hasPlatformOS(platforms, "linux")
+
 			usedNames := map[string]bool{
-				"profile.jsonc":       true,
-				"README.txt":          true,
-				"start-windows.bat":   true,
-				"start-macos.command": true,
-				"start-linux.sh":      true,
+				"profile.jsonc": true,
+				"README.txt":    true,
+			}
+			if hasWindows {
+				usedNames["start-windows.bat"] = true
+			}
+			if hasDarwin {
+				usedNames["start-macos.command"] = true
+			}
+			if hasLinux {
+				usedNames["start-linux.sh"] = true
 			}
 			for _, binName := range binaries {
 				usedNames[binName] = true
@@ -277,64 +287,74 @@ func newBundleCmd(opts *rootOptions) *cobra.Command {
 				return emitErr(1, fmt.Sprintf("write %s: %v", bundleProfilePath, err), nil)
 			}
 
-			// Step 9: Write startup scripts.
-			winBin := pickPlatformBinary(platforms, "windows", "cwm-windows-amd64.exe")
-			macBin := pickPlatformBinary(platforms, "darwin", "cwm-darwin-arm64")
-			linuxBin := pickPlatformBinary(platforms, "linux", "cwm-linux-amd64")
+			// Step 9: Write startup scripts only for OSes present in --platforms.
+			scripts := make([]string, 0, 3)
 
-			winScript := strings.Join([]string{
-				"@echo off",
-				"chcp 65001 >nul",
-				"cd /d \"%~dp0\"",
-				winBin + ` up --profile profile.jsonc --log-file logs\cwm.log`,
-				"echo.",
-				`echo 程序已退出（退出码 %ERRORLEVEL%）。完整日志位于 logs\cwm.log`,
-				"pause",
-				"",
-			}, "\r\n")
-			macScript := strings.Join([]string{
-				"#!/bin/sh",
-				"cd \"$(dirname \"$0\")\"",
-				"./" + macBin + " up --profile profile.jsonc --log-file logs/cwm.log",
-				"code=$?",
-				"echo",
-				"echo \"程序已退出（退出码 $code）。完整日志位于 logs/cwm.log\"",
-				"printf \"按回车键关闭窗口...\"",
-				"read _",
-				"exit $code",
-				"",
-			}, "\n")
-			linuxScript := strings.Join([]string{
-				"#!/bin/sh",
-				"cd \"$(dirname \"$0\")\"",
-				"./" + linuxBin + " up --profile profile.jsonc --log-file logs/cwm.log",
-				"code=$?",
-				"echo",
-				"echo \"程序已退出（退出码 $code）。完整日志位于 logs/cwm.log\"",
-				"printf \"按回车键关闭窗口...\"",
-				"read _",
-				"exit $code",
-				"",
-			}, "\n")
+			if hasWindows {
+				winBin := pickPlatformBinary(platforms, "windows", "cwm-windows-amd64.exe")
+				winScript := strings.Join([]string{
+					"@echo off",
+					"chcp 65001 >nul",
+					"cd /d \"%~dp0\"",
+					winBin + ` up --profile profile.jsonc --log-file logs\cwm.log`,
+					"echo.",
+					`echo 程序已退出（退出码 %ERRORLEVEL%）。完整日志位于 logs\cwm.log`,
+					"pause",
+					"",
+				}, "\r\n")
+				winScriptPath := filepath.Join(absOutDir, "start-windows.bat")
+				if err := os.WriteFile(winScriptPath, []byte(winScript), 0o644); err != nil {
+					return emitErr(1, fmt.Sprintf("write %s: %v", winScriptPath, err), nil)
+				}
+				scripts = append(scripts, "start-windows.bat")
+			}
 
-			winScriptPath := filepath.Join(absOutDir, "start-windows.bat")
-			macScriptPath := filepath.Join(absOutDir, "start-macos.command")
-			linuxScriptPath := filepath.Join(absOutDir, "start-linux.sh")
+			if hasDarwin {
+				macBin := pickPlatformBinary(platforms, "darwin", "cwm-darwin-arm64")
+				macScript := strings.Join([]string{
+					"#!/bin/sh",
+					"cd \"$(dirname \"$0\")\"",
+					"./" + macBin + " up --profile profile.jsonc --log-file logs/cwm.log",
+					"code=$?",
+					"echo",
+					"echo \"程序已退出（退出码 $code）。完整日志位于 logs/cwm.log\"",
+					"printf \"按回车键关闭窗口...\"",
+					"read _",
+					"exit $code",
+					"",
+				}, "\n")
+				macScriptPath := filepath.Join(absOutDir, "start-macos.command")
+				if err := os.WriteFile(macScriptPath, []byte(macScript), 0o755); err != nil {
+					return emitErr(1, fmt.Sprintf("write %s: %v", macScriptPath, err), nil)
+				}
+				if err := os.Chmod(macScriptPath, 0o755); err != nil {
+					return emitErr(1, fmt.Sprintf("chmod %s: %v", macScriptPath, err), nil)
+				}
+				scripts = append(scripts, "start-macos.command")
+			}
 
-			if err := os.WriteFile(winScriptPath, []byte(winScript), 0o644); err != nil {
-				return emitErr(1, fmt.Sprintf("write %s: %v", winScriptPath, err), nil)
-			}
-			if err := os.WriteFile(macScriptPath, []byte(macScript), 0o755); err != nil {
-				return emitErr(1, fmt.Sprintf("write %s: %v", macScriptPath, err), nil)
-			}
-			if err := os.Chmod(macScriptPath, 0o755); err != nil {
-				return emitErr(1, fmt.Sprintf("chmod %s: %v", macScriptPath, err), nil)
-			}
-			if err := os.WriteFile(linuxScriptPath, []byte(linuxScript), 0o755); err != nil {
-				return emitErr(1, fmt.Sprintf("write %s: %v", linuxScriptPath, err), nil)
-			}
-			if err := os.Chmod(linuxScriptPath, 0o755); err != nil {
-				return emitErr(1, fmt.Sprintf("chmod %s: %v", linuxScriptPath, err), nil)
+			if hasLinux {
+				linuxBin := pickPlatformBinary(platforms, "linux", "cwm-linux-amd64")
+				linuxScript := strings.Join([]string{
+					"#!/bin/sh",
+					"cd \"$(dirname \"$0\")\"",
+					"./" + linuxBin + " up --profile profile.jsonc --log-file logs/cwm.log",
+					"code=$?",
+					"echo",
+					"echo \"程序已退出（退出码 $code）。完整日志位于 logs/cwm.log\"",
+					"printf \"按回车键关闭窗口...\"",
+					"read _",
+					"exit $code",
+					"",
+				}, "\n")
+				linuxScriptPath := filepath.Join(absOutDir, "start-linux.sh")
+				if err := os.WriteFile(linuxScriptPath, []byte(linuxScript), 0o755); err != nil {
+					return emitErr(1, fmt.Sprintf("write %s: %v", linuxScriptPath, err), nil)
+				}
+				if err := os.Chmod(linuxScriptPath, 0o755); err != nil {
+					return emitErr(1, fmt.Sprintf("chmod %s: %v", linuxScriptPath, err), nil)
+				}
+				scripts = append(scripts, "start-linux.sh")
 			}
 
 			// Step 10: Write README.txt with all 4 mandatory notices (06 §3.3).
@@ -350,12 +370,10 @@ func newBundleCmd(opts *rootOptions) *cobra.Command {
 				desc = loadRes.Root.ProfileMeta.Description
 			}
 			readmePath := filepath.Join(absOutDir, "README.txt")
-			readmeContent := buildBundleReadme(displayName, desc, len(loadRes.Networks))
+			readmeContent := buildBundleReadme(displayName, desc, len(loadRes.Networks), hasWindows, hasDarwin, hasLinux)
 			if err := os.WriteFile(readmePath, []byte(readmeContent), 0o644); err != nil {
 				return emitErr(1, fmt.Sprintf("write %s: %v", readmePath, err), nil)
 			}
-
-			scripts := []string{"start-windows.bat", "start-macos.command", "start-linux.sh"}
 
 			// Step 11: Emit output.
 			if opts.format == formatJSON {
@@ -378,7 +396,9 @@ func newBundleCmd(opts *rootOptions) *cobra.Command {
 			if len(copiedAssets) > 0 {
 				fmt.Fprintf(out, "  assets:   %s\n", strings.Join(copiedAssets, ", "))
 			}
-			fmt.Fprintf(out, "  scripts:  %s\n", strings.Join(scripts, ", "))
+			if len(scripts) > 0 {
+				fmt.Fprintf(out, "  scripts:  %s\n", strings.Join(scripts, ", "))
+			}
 			return nil
 		},
 	}
@@ -418,6 +438,15 @@ func parsePlatforms(raw string) ([]targetPlatform, error) {
 		return nil, errors.New("--platforms must specify at least one goos/goarch target")
 	}
 	return out, nil
+}
+
+func hasPlatformOS(platforms []targetPlatform, osName string) bool {
+	for _, p := range platforms {
+		if p.OS == osName {
+			return true
+		}
+	}
+	return false
 }
 
 func pickPlatformBinary(platforms []targetPlatform, osName, fallback string) string {
@@ -476,7 +505,7 @@ func copyFileWithGuard(srcPath, dstPath string, mode os.FileMode) error {
 	return out.Close()
 }
 
-func buildBundleReadme(displayName, description string, networkCount int) string {
+func buildBundleReadme(displayName, description string, networkCount int, hasWindows, hasDarwin, hasLinux bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "ConnectWithMe 发放包 — %s\n", displayName)
 	fmt.Fprintln(&b, "==================================================")
@@ -486,9 +515,18 @@ func buildBundleReadme(displayName, description string, networkCount int) string
 	fmt.Fprintf(&b, "网络数量: %d\n\n", networkCount)
 
 	fmt.Fprintln(&b, "启动方式:")
-	fmt.Fprintln(&b, "  - Windows: 双击运行 start-windows.bat")
-	fmt.Fprintln(&b, "  - macOS:   双击运行 start-macos.command")
-	fmt.Fprintln(&b, "  - Linux:   运行 ./start-linux.sh")
+	if hasWindows {
+		fmt.Fprintln(&b, "  - Windows: 双击运行 start-windows.bat")
+	}
+	if hasDarwin {
+		fmt.Fprintln(&b, "  - macOS:   双击运行 start-macos.command")
+	}
+	if hasLinux {
+		fmt.Fprintln(&b, "  - Linux:   运行 ./start-linux.sh")
+	}
+	if !hasWindows && !hasDarwin && !hasLinux {
+		fmt.Fprintln(&b, "  - 运行对应平台可执行文件并传入: up --profile profile.jsonc --log-file logs/cwm.log")
+	}
 	fmt.Fprintln(&b)
 
 	fmt.Fprintln(&b, "重要安全与排障提示:")

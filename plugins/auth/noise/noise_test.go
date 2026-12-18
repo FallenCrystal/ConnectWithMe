@@ -3,6 +3,7 @@ package noiseauth
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"ConnectWithMe/core/model"
 	"ConnectWithMe/core/registry"
 	"ConnectWithMe/core/schema"
+	"github.com/tailscale/hujson"
 )
 
 type simPacketCarrier struct {
@@ -472,6 +474,270 @@ func TestTools_KeygenPubkeyAuthorizeRevoke(t *testing.T) {
 	revoked, _ := os.ReadFile(profilePath)
 	if !strings.Contains(string(revoked), `"disabled"`) || !strings.Contains(string(revoked), "true") {
 		t.Fatalf("revoke did not set disabled: true:\n%s", string(revoked))
+	}
+
+	// Duplicate public key in inline authorized_peers MUST be rejected with exit code 2.
+	stderr.Reset()
+	if code := toolMap["authorize"].Run(tc, []string{"--profile", profilePath, "--name", "PlayerB_Dup", "--key", keyPath}); code != 2 {
+		t.Fatalf("duplicate inline authorize exit=%d, want 2; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(strings.ToLower(stderr.String()), "duplicate") {
+		t.Fatalf("expected duplicate public key message, got: %s", stderr.String())
+	}
+}
+
+func TestTools_AuthorizeRevoke_PeersFileAutoDetectExplicitAndDuplicates(t *testing.T) {
+	dir := t.TempDir()
+	spec, _ := registry.Default().Lookup(PluginType)
+	toolMap := make(map[string]contract.ToolSpec)
+	for _, ts := range spec.Tools {
+		toolMap[ts.Name] = ts
+	}
+
+	runTool := func(name string, jsonOut bool, args ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		tc := contract.ToolContext{
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			JSON:       jsonOut,
+			WorkDir:    dir,
+			PatchJSONC: config.PatchJSONC,
+		}
+		code := toolMap[name].Run(tc, args)
+		return code, stdout.String(), stderr.String()
+	}
+
+	hostPriv, hostPub, _ := GenerateKeypair()
+	hostKeyPath := filepath.Join(dir, "sub", "host.cwmkey")
+	if err := os.MkdirAll(filepath.Dir(hostKeyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteKeyFile(hostKeyPath, "Host", hostPriv); err != nil {
+		t.Fatal(err)
+	}
+
+	_, pubA, _ := GenerateKeypair()
+	privB, pubB, _ := GenerateKeypair()
+	keyBPath := filepath.Join(dir, "player_b.cwmkey")
+	if err := WriteKeyFile(keyBPath, "PlayerB", privB); err != nil {
+		t.Fatal(err)
+	}
+	_, pubC, _ := GenerateKeypair()
+	_, pubInline, _ := GenerateKeypair()
+
+	// 1. Auto-detect authorized_peers_file resolved relative to profile directory (preserving comments!).
+	peersDir := filepath.Join(dir, "peers")
+	if err := os.MkdirAll(peersDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	peersPath := filepath.Join(peersDir, "allowed.jsonc")
+	peersJSONC := `// Managed external peers list
+[
+  // PlayerA comment should stay intact
+  {
+    "name": "PlayerA",
+    "public_key": "` + EncodeKey(pubA) + `",
+  },
+]
+`
+	if err := os.WriteFile(peersPath, []byte(peersJSONC), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	profilePath := filepath.Join(dir, "sub", "host.jsonc")
+	profileJSONC := `{
+  // Host profile comment
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+  "networks": [
+    {
+      "id": "default",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": "./host.cwmkey",
+          "trusted_hosts": [
+            { "name": "AnchorHost", "public_key": "` + EncodeKey(hostPub) + `" }
+          ],
+          "authorized_peers": [
+            { "name": "InlinePeer", "public_key": "` + EncodeKey(pubInline) + `" }
+          ],
+          "authorized_peers_file": "../peers/allowed.jsonc"
+        }
+      }
+    }
+  ]
+}
+`
+	if err := os.WriteFile(profilePath, []byte(profileJSONC), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Auto-detect authorize -> patches ../peers/allowed.jsonc, leaves profile unchanged.
+	code, stdout, stderr := runTool("authorize", true, "--profile", profilePath, "--name", "PlayerB", "--key", keyBPath, "--publish", "game-*")
+	if code != 0 {
+		t.Fatalf("auto-detect authorize exit=%d stderr=%s", code, stderr)
+	}
+	var authRes struct {
+		Authorized bool      `json:"authorized"`
+		Profile    string    `json:"profile"`
+		PeersFile  string    `json:"peers_file"`
+		Peer       PeerEntry `json:"peer"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &authRes); err != nil {
+		t.Fatalf("decode authorize json: %v\n%s", err, stdout)
+	}
+	if !authRes.Authorized || filepath.Clean(authRes.PeersFile) != filepath.Clean(peersPath) || authRes.Peer.PublicKey != EncodeKey(pubB) {
+		t.Fatalf("unexpected authorize json: %+v", authRes)
+	}
+
+	profAfter, _ := os.ReadFile(profilePath)
+	if string(profAfter) != profileJSONC {
+		t.Fatalf("profile.jsonc should not have been modified when authorized_peers_file is set:\n%s", string(profAfter))
+	}
+
+	peersAfter, _ := os.ReadFile(peersPath)
+	if !strings.Contains(string(peersAfter), "// Managed external peers list") ||
+		!strings.Contains(string(peersAfter), "// PlayerA comment should stay intact") ||
+		!strings.Contains(string(peersAfter), EncodeKey(pubB)) {
+		t.Fatalf("peers file comments or new peer missing:\n%s", string(peersAfter))
+	}
+
+	// Verify auth.noise loads the resulting profile + external peers file cleanly!
+	p := New()
+	if err := p.Provision(contract.ProvisionContext{
+		ResolvePath: func(fp schema.FilePath) string {
+			if filepath.IsAbs(string(fp)) {
+				return string(fp)
+			}
+			return filepath.Join(filepath.Dir(profilePath), string(fp))
+		},
+	}, &Config{
+		KeyFile:             "./host.cwmkey",
+		TrustedHosts:        []PeerEntry{{Name: "AnchorHost", PublicKey: EncodeKey(hostPub)}},
+		AuthorizedPeers:     []PeerEntry{{Name: "InlinePeer", PublicKey: EncodeKey(pubInline)}},
+		AuthorizedPeersFile: "../peers/allowed.jsonc",
+	}); err != nil {
+		t.Fatalf("Provision with patched authorized_peers_file failed: %v", err)
+	}
+	if ident, ok := p.LookupPeer(DeriveNodeID(pubB)); !ok || ident.DisplayName != "PlayerB" {
+		t.Fatalf("expected PlayerB authorized after patch, got (%+v, %v)", ident, ok)
+	}
+
+	// 2. Duplicate checks:
+	// 2a. Duplicate already in external peers file.
+	code, _, stderr = runTool("authorize", false, "--profile", profilePath, "--name", "PlayerB_Again", "--key", keyBPath)
+	if code != 2 || !strings.Contains(strings.ToLower(stderr), "duplicate") {
+		t.Fatalf("duplicate in peers file: exit=%d stderr=%s", code, stderr)
+	}
+	// 2b. Duplicate already in inline authorized_peers of profile.
+	code, _, stderr = runTool("authorize", false, "--profile", profilePath, "--name", "InlineDup", "--public-key", EncodeKey(pubInline))
+	if code != 2 || !strings.Contains(strings.ToLower(stderr), "duplicate") {
+		t.Fatalf("duplicate in inline authorized_peers: exit=%d stderr=%s", code, stderr)
+	}
+	// 2c. Duplicate already in trusted_hosts of profile.
+	code, _, stderr = runTool("authorize", false, "--profile", profilePath, "--name", "HostDup", "--public-key", EncodeKey(hostPub))
+	if code != 2 || !strings.Contains(strings.ToLower(stderr), "duplicate") {
+		t.Fatalf("duplicate in trusted_hosts: exit=%d stderr=%s", code, stderr)
+	}
+
+	// 3. Auto-detect revoke in external peers file (preserving comments!).
+	code, stdout, stderr = runTool("revoke", true, "--profile", profilePath, "--name", "PlayerB")
+	if code != 0 {
+		t.Fatalf("auto-detect revoke exit=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, `"peers_file"`) {
+		t.Fatalf("expected peers_file in revoke JSON output: %s", stdout)
+	}
+	peersRevoked, _ := os.ReadFile(peersPath)
+	if !strings.Contains(string(peersRevoked), "// Managed external peers list") ||
+		!strings.Contains(string(peersRevoked), "// PlayerA comment should stay intact") {
+		t.Fatalf("revoke lost comments in peers file:\n%s", string(peersRevoked))
+	}
+	stdPeers, err := hujson.Standardize(peersRevoked)
+	if err != nil {
+		t.Fatalf("standardize revoked peers file: %v", err)
+	}
+	var entries []PeerEntry
+	if err := json.Unmarshal(stdPeers, &entries); err != nil {
+		t.Fatalf("unmarshal revoked peers file: %v", err)
+	}
+	if len(entries) != 2 || entries[0].Disabled || !entries[1].Disabled || entries[1].Name != "PlayerB" {
+		t.Fatalf("unexpected peers after revoke: %+v", entries)
+	}
+
+	// 4. Hybrid revoke fallback: revoking InlinePeer still patches host.jsonc when not in peers file!
+	code, _, stderr = runTool("revoke", false, "--profile", profilePath, "--name", "InlinePeer")
+	if code != 0 {
+		t.Fatalf("hybrid inline revoke exit=%d stderr=%s", code, stderr)
+	}
+	profRevoked, _ := os.ReadFile(profilePath)
+	if !strings.Contains(string(profRevoked), "// Host profile comment") || !strings.Contains(string(profRevoked), `"disabled"`) {
+		t.Fatalf("hybrid inline revoke failed:\n%s", string(profRevoked))
+	}
+
+	// 5. Explicit --peers-file standalone (no --profile) creating a new file on authorize, rejecting duplicate, and revoking.
+	standalonePeers := filepath.Join(dir, "standalone", "new_peers.jsonc")
+	code, stdout, stderr = runTool("authorize", true, "--peers-file", standalonePeers, "--name", "PlayerC", "--public-key", EncodeKey(pubC))
+	if code != 0 {
+		t.Fatalf("standalone --peers-file authorize exit=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, `"peers_file"`) {
+		t.Fatalf("expected peers_file in standalone authorize json: %s", stdout)
+	}
+
+	// Duplicate in standalone --peers-file -> exit 2.
+	code, _, stderr = runTool("authorize", false, "--peers-file", standalonePeers, "--name", "PlayerC_Dup", "--public-key", EncodeKey(pubC))
+	if code != 2 || !strings.Contains(strings.ToLower(stderr), "duplicate") {
+		t.Fatalf("standalone duplicate exit=%d stderr=%s", code, stderr)
+	}
+
+	// Revoke in standalone --peers-file -> exit 0.
+	code, _, stderr = runTool("revoke", false, "--peers-file", standalonePeers, "--name", "PlayerC")
+	if code != 0 {
+		t.Fatalf("standalone revoke exit=%d stderr=%s", code, stderr)
+	}
+	rawStandalone, err := os.ReadFile(standalonePeers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdStandalone, err := hujson.Standardize(rawStandalone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var standEntries []PeerEntry
+	if err := json.Unmarshal(stdStandalone, &standEntries); err != nil || len(standEntries) != 1 || !standEntries[0].Disabled {
+		t.Fatalf("unexpected standalone entries after revoke: err=%v entries=%+v", err, standEntries)
+	}
+
+	// Revoke missing peer in standalone --peers-file -> exit 2 with message.
+	code, _, stderr = runTool("revoke", false, "--peers-file", standalonePeers, "--name", "NoSuchPeer")
+	if code != 2 || !strings.Contains(stderr, "NoSuchPeer") {
+		t.Fatalf("standalone missing revoke: exit=%d stderr=%s", code, stderr)
+	}
+
+	// 6. Placeholder authorized_peers_file in profile advises --peers-file cleanly.
+	tmplProf := filepath.Join(dir, "placeholder.jsonc")
+	if err := os.WriteFile(tmplProf, []byte(`{
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+  "networks": [{
+    "id": "default",
+    "auth": {
+      "type": "auth.noise",
+      "config": {
+        "key_file": "./host.cwmkey",
+        "authorized_peers_file": "${param.peers_file}"
+      }
+    }
+  }]
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = runTool("authorize", false, "--profile", tmplProf, "--name", "PlayerA", "--public-key", EncodeKey(pubA))
+	if code != 2 || !strings.Contains(stderr, "--peers-file") {
+		t.Fatalf("placeholder authorized_peers_file expected exit 2 advising --peers-file: exit=%d stderr=%s", code, stderr)
 	}
 }
 

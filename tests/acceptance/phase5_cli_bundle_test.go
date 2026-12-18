@@ -981,7 +981,10 @@ func TestPhase5_CLIAndBundleAcceptance(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(binDir, hostBinName), realBinBytes, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		for _, stub := range []string{"cwm-windows-amd64.exe", "cwm-darwin-arm64"} {
+		for _, stub := range []string{"cwm-linux-amd64", "cwm-windows-amd64.exe", "cwm-darwin-arm64"} {
+			if stub == hostBinName {
+				continue
+			}
 			if err := os.WriteFile(filepath.Join(binDir, stub), []byte("stub-binary-"+stub), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -989,7 +992,7 @@ func TestPhase5_CLIAndBundleAcceptance(t *testing.T) {
 
 		localPort := allocFreeTCPPort(t)
 		bundleOutDir := filepath.Join(dir, "dist", "PlayerB")
-		platformsArg := hostPlatform + ",windows/amd64,darwin/arm64"
+		platformsArg := hostPlatform + ",linux/amd64,windows/amd64,darwin/arm64"
 
 		bOut, bErr, code := env.run(t, dir, "--format", "json", "bundle",
 			"--profile", cliTemplateProfile,
@@ -1018,6 +1021,9 @@ func TestPhase5_CLIAndBundleAcceptance(t *testing.T) {
 		}
 		if err := json.Unmarshal([]byte(bOut), &bundleJSON); err != nil {
 			t.Fatalf("unmarshal bundle json: %v\n%s", err, bOut)
+		}
+		if len(bundleJSON.Scripts) != 3 {
+			t.Fatalf("expected 3 startup scripts for linux+windows+darwin bundle, got %v", bundleJSON.Scripts)
 		}
 
 		// Check binaries & 0755 permissions.
@@ -1108,6 +1114,54 @@ func TestPhase5_CLIAndBundleAcceptance(t *testing.T) {
 		} {
 			if !strings.Contains(readme, want) {
 				t.Fatalf("README.txt missing required notice %q:\n%s", want, readme)
+			}
+		}
+
+		// 3b. Platform-matched startup script check: Windows-only bundle MUST only generate start-windows.bat.
+		winOnlyOutDir := filepath.Join(dir, "dist", "PlayerB_WinOnly")
+		winOut, winErr, winCode := env.run(t, dir, "--format", "json", "bundle",
+			"--profile", cliTemplateProfile,
+			"-p", "key_file="+cliID.KeyPath,
+			"-p", "host_public_key="+hostID.Entry.PublicKey,
+			"-p", "host_address="+hostTCPAddr,
+			"-p", "service_id=bundle-echo",
+			"-p", "local_port="+strconv.Itoa(localPort),
+			"--name", "BundlePlayerBWin",
+			"--out", winOnlyOutDir,
+			"--platforms", "windows/amd64",
+			"--binary-dir", binDir,
+		)
+		if winCode != 0 {
+			t.Fatalf("windows-only cwm bundle failed: code=%d out=%s err=%s", winCode, winOut, winErr)
+		}
+		var winBundleJSON struct {
+			Scripts []string `json:"scripts"`
+		}
+		if err := json.Unmarshal([]byte(winOut), &winBundleJSON); err != nil {
+			t.Fatalf("unmarshal windows-only bundle json: %v\n%s", err, winOut)
+		}
+		if len(winBundleJSON.Scripts) != 1 || winBundleJSON.Scripts[0] != "start-windows.bat" {
+			t.Fatalf("windows-only bundle scripts = %v, want [start-windows.bat]", winBundleJSON.Scripts)
+		}
+		if _, err := os.Stat(filepath.Join(winOnlyOutDir, "start-windows.bat")); err != nil {
+			t.Fatalf("windows-only bundle missing start-windows.bat: %v", err)
+		}
+		for _, unwanted := range []string{"start-macos.command", "start-linux.sh"} {
+			if _, err := os.Stat(filepath.Join(winOnlyOutDir, unwanted)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("windows-only bundle must NOT create %s (stat err=%v)", unwanted, err)
+			}
+		}
+		winOnlyBat, err := os.ReadFile(filepath.Join(winOnlyOutDir, "start-windows.bat"))
+		if err != nil || !strings.Contains(string(winOnlyBat), "cwm-windows-amd64.exe up --profile profile.jsonc --log-file logs\\cwm.log") {
+			t.Fatalf("windows-only start-windows.bat invalid: err=%v content=%s", err, string(winOnlyBat))
+		}
+		winOnlyReadme, err := os.ReadFile(filepath.Join(winOnlyOutDir, "README.txt"))
+		if err != nil {
+			t.Fatalf("read windows-only README.txt: %v", err)
+		}
+		for _, want := range []string{".cwmkey", "xattr -dr com.apple.quarantine", "SmartScreen", "logs/cwm.log"} {
+			if !strings.Contains(string(winOnlyReadme), want) {
+				t.Fatalf("windows-only README.txt missing required notice %q:\n%s", want, string(winOnlyReadme))
 			}
 		}
 

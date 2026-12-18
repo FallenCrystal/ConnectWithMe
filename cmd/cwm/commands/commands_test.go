@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -18,8 +20,11 @@ import (
 
 	"ConnectWithMe/cmd/cwm/adminipc"
 	"ConnectWithMe/core/config"
+	"ConnectWithMe/core/contract"
 	"ConnectWithMe/core/events"
+	"ConnectWithMe/core/model"
 	"ConnectWithMe/core/registry"
+	"ConnectWithMe/core/runtime"
 	"github.com/tailscale/hujson"
 
 	_ "ConnectWithMe/plugins/standard"
@@ -611,6 +616,461 @@ func TestBundle_GenerationAndSameFileGuard(t *testing.T) {
 	)
 	if code != 2 {
 		t.Fatalf("foreign platform without --binary-dir exit=%d, want 2", code)
+	}
+}
+
+func TestBundle_PlatformMatchedStartupScripts(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "player.cwmkey")
+	if code, _, stderr := runCLI(t, "tool", "auth.noise", "keygen", "--name", "PlayerWin", "--out", keyPath); code != 0 {
+		t.Fatalf("keygen failed: %s", stderr)
+	}
+
+	binDir := filepath.Join(dir, "bins")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		"cwm-windows-amd64.exe",
+		"cwm-darwin-arm64",
+		"cwm-linux-arm64",
+	} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("stub-"+name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	profilePath := filepath.Join(dir, "client.jsonc")
+	if err := os.WriteFile(profilePath, []byte(`{
+  "$schema": "./cwm.schema.json",
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+  "networks": [{
+    "id": "default",
+    "auth": {
+      "type": "auth.noise",
+      "config": { "key_file": "./player.cwmkey" }
+    }
+  }]
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name           string
+		platforms      string
+		wantScripts    []string
+		absentScripts  []string
+		scriptFile     string
+		wantCmdSubstr  string
+		wantCRLF       bool
+	}{
+		{
+			name:          "windows_only",
+			platforms:     "windows/amd64",
+			wantScripts:   []string{"start-windows.bat"},
+			absentScripts: []string{"start-macos.command", "start-linux.sh"},
+			scriptFile:    "start-windows.bat",
+			wantCmdSubstr: `cwm-windows-amd64.exe up --profile profile.jsonc --log-file logs\cwm.log`,
+			wantCRLF:      true,
+		},
+		{
+			name:          "darwin_only",
+			platforms:     "darwin/arm64",
+			wantScripts:   []string{"start-macos.command"},
+			absentScripts: []string{"start-windows.bat", "start-linux.sh"},
+			scriptFile:    "start-macos.command",
+			wantCmdSubstr: `./cwm-darwin-arm64 up --profile profile.jsonc --log-file logs/cwm.log`,
+			wantCRLF:      false,
+		},
+		{
+			name:          "linux_arm64_only",
+			platforms:     "linux/arm64",
+			wantScripts:   []string{"start-linux.sh"},
+			absentScripts: []string{"start-windows.bat", "start-macos.command"},
+			scriptFile:    "start-linux.sh",
+			wantCmdSubstr: `./cwm-linux-arm64 up --profile profile.jsonc --log-file logs/cwm.log`,
+			wantCRLF:      false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outDir := filepath.Join(dir, "dist_"+tc.name)
+			code, stdout, stderr := runCLI(t, "--format", "json", "bundle",
+				"--profile", profilePath,
+				"--name", "Bundle-"+tc.name,
+				"--out", outDir,
+				"--platforms", tc.platforms,
+				"--binary-dir", binDir,
+			)
+			if code != 0 {
+				t.Fatalf("bundle (%s) exit=%d stderr=%s stdout=%s", tc.platforms, code, stderr, stdout)
+			}
+
+			var bOut bundleJSONOutput
+			if err := json.Unmarshal([]byte(stdout), &bOut); err != nil {
+				t.Fatalf("decode bundle json: %v\n%s", err, stdout)
+			}
+			if !slices.Equal(bOut.Scripts, tc.wantScripts) {
+				t.Fatalf("scripts = %v, want %v", bOut.Scripts, tc.wantScripts)
+			}
+
+			for _, absent := range tc.absentScripts {
+				if _, err := os.Stat(filepath.Join(outDir, absent)); !os.IsNotExist(err) {
+					t.Fatalf("unexpected script %s created for platforms=%s (stat err=%v)", absent, tc.platforms, err)
+				}
+			}
+
+			scriptBytes, err := os.ReadFile(filepath.Join(outDir, tc.scriptFile))
+			if err != nil {
+				t.Fatalf("read %s: %v", tc.scriptFile, err)
+			}
+			if !strings.Contains(string(scriptBytes), tc.wantCmdSubstr) {
+				t.Fatalf("%s missing %q:\n%s", tc.scriptFile, tc.wantCmdSubstr, string(scriptBytes))
+			}
+			if tc.wantCRLF && !strings.Contains(string(scriptBytes), "\r\n") {
+				t.Fatalf("%s expected CRLF line endings", tc.scriptFile)
+			}
+			if !tc.wantCRLF && strings.Contains(string(scriptBytes), "\r\n") {
+				t.Fatalf("%s expected LF line endings", tc.scriptFile)
+			}
+
+			// All 4 mandatory README notices must still be preserved regardless of --platforms.
+			readmeBytes, err := os.ReadFile(filepath.Join(outDir, "README.txt"))
+			if err != nil {
+				t.Fatalf("read README.txt: %v", err)
+			}
+			readme := string(readmeBytes)
+			for _, needle := range []string{"xattr -dr com.apple.quarantine", "SmartScreen", "logs/cwm.log", "吊销"} {
+				if !strings.Contains(readme, needle) {
+					t.Fatalf("README.txt missing required notice %q:\n%s", needle, readme)
+				}
+			}
+		})
+	}
+}
+
+func TestRenderTextRuntimeEvent_HumanReadable(t *testing.T) {
+	peerID := model.NodeID("n_hostpeer1234567890abcd")
+	tcpLocal := model.EndpointDesc{Kind: model.EndpointKindIP, Value: "127.0.0.1:45000", Transport: "tcp"}
+	tcpRemote := model.EndpointDesc{Kind: model.EndpointKindIP, Value: "198.51.100.10:17001", Transport: "tcp"}
+	tcpMeta := model.NewLinkMeta(model.DirectionOutbound, "main_host", tcpLocal, tcpRemote, model.LinkCapabilities{
+		NativeReliability: model.ReliabilityOrderedStream,
+		MaxFrameBytes:     65535,
+	})
+	// Simulate verified observation updating EffectiveRemote while keeping local.Transport fallback.
+	udpLocal := model.EndpointDesc{Kind: model.EndpointKindIP, Value: "0.0.0.0:17002", Transport: "udp"}
+	udpImm := model.EndpointDesc{Kind: model.EndpointKindIP, Value: "127.0.0.1:50000", Transport: "udp"}
+	udpMeta := model.NewLinkMeta(model.DirectionInbound, "udp_in", udpLocal, udpImm, model.LinkCapabilities{
+		NativeReliability: model.ReliabilityUnreliablePacket,
+		MaxFrameBytes:     1227,
+	})
+	udpMeta.AppendObservation(model.ObservedEndpoint{
+		Endpoint:       model.EndpointDesc{Kind: model.EndpointKindIP, Value: "203.0.113.45:61020"},
+		Verified:       true,
+		VerifierPlugin: "decorator.proxy_protocol",
+		ObservedAt:     time.Now(),
+	})
+
+	snap := &runtime.EngineSnapshot{
+		Networks: []runtime.NetworkSnapshot{
+			{
+				ID: "default",
+				Sessions: []contract.SessionInfo{
+					{
+						Peer:  model.PeerIdentity{NodeID: peerID, DisplayName: "房主节点"},
+						State: contract.SessionActive,
+						Links: []contract.LinkMetricsSnapshot{
+							{
+								LinkID:      7,
+								Meta:        tcpMeta,
+								State:       contract.LinkActive,
+								SmoothedRTT: 42 * time.Millisecond,
+								LossRate:    0.015,
+							},
+							{
+								LinkID:      8,
+								Meta:        udpMeta,
+								State:       contract.LinkActive,
+								SmoothedRTT: 17 * time.Millisecond,
+								LossRate:    0,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	renderer := newTextEventRenderer()
+
+	// 1. EventSessionUp -> displays DisplayName (NodeID), #LinkID, transport, EffectiveRemote, RTT, loss.
+	var buf bytes.Buffer
+	renderer.RenderWithSnapshot(&buf, contract.RuntimeEvent{
+		Type:    contract.EventSessionUp,
+		Network: "default",
+		Peer:    peerID,
+		LinkID:  7,
+	}, snap)
+	upLine := buf.String()
+	for _, want := range []string{"房主节点 (" + string(peerID) + ")", "#7", "tcp:198.51.100.10:17001", "延迟 42ms", "丢包 1.5%"} {
+		if !strings.Contains(upLine, want) {
+			t.Fatalf("EventSessionUp line missing %q:\n%s", want, upLine)
+		}
+	}
+
+	// 2. EventPrimaryChanged -> displays local.Transport fallback + verified EffectiveRemote + RTT + loss.
+	buf.Reset()
+	renderer.RenderWithSnapshot(&buf, contract.RuntimeEvent{
+		Type:    contract.EventPrimaryChanged,
+		Network: "default",
+		Peer:    peerID,
+		LinkID:  8,
+		Data:    contract.PathDecision{StreamPrimary: 8},
+	}, snap)
+	primaryLine := buf.String()
+	for _, want := range []string{"#8", "udp", "203.0.113.45:61020", "延迟 17ms", "丢包 0.0%"} {
+		if !strings.Contains(primaryLine, want) {
+			t.Fatalf("EventPrimaryChanged line missing %q:\n%s", want, primaryLine)
+		}
+	}
+
+	// 3. EventSessionOrphaned -> displays DisplayName (NodeID).
+	buf.Reset()
+	renderer.RenderWithSnapshot(&buf, contract.RuntimeEvent{
+		Type:    contract.EventSessionOrphaned,
+		Network: "default",
+		Peer:    peerID,
+	}, snap)
+	if !strings.Contains(buf.String(), "房主节点 ("+string(peerID)+")") {
+		t.Fatalf("EventSessionOrphaned missing peer DisplayName (NodeID):\n%s", buf.String())
+	}
+
+	// 4. EventSessionDown AFTER session is removed from snapshot -> still displays DisplayName (NodeID) via cache!
+	emptySnap := &runtime.EngineSnapshot{
+		Networks: []runtime.NetworkSnapshot{{ID: "default"}},
+	}
+	buf.Reset()
+	renderer.RenderWithSnapshot(&buf, contract.RuntimeEvent{
+		Type:    contract.EventSessionDown,
+		Network: "default",
+		Peer:    peerID,
+	}, emptySnap)
+	if !strings.Contains(buf.String(), "房主节点 ("+string(peerID)+")") {
+		t.Fatalf("EventSessionDown missing cached peer DisplayName (NodeID):\n%s", buf.String())
+	}
+
+	// 5. Fallback when engine/snapshot is nil -> prints raw NodeID without panic.
+	buf.Reset()
+	renderTextRuntimeEvent(&buf, contract.RuntimeEvent{
+		Type:    contract.EventSessionUp,
+		Network: "default",
+		Peer:    peerID,
+		LinkID:  9,
+	}, nil)
+	if got := buf.String(); !strings.Contains(got, string(peerID)) || !strings.Contains(got, "#9") {
+		t.Fatalf("unexpected nil-engine EventSessionUp output: %s", got)
+	}
+}
+
+func TestUp_LiveTextConsoleOutput_DisplaysPeerNameRouteAndTags(t *testing.T) {
+	cfgHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("HOME", cfgHome)
+
+	dir := t.TempDir()
+	hostKey := filepath.Join(dir, "host.cwmkey")
+	cliKey := filepath.Join(dir, "cli.cwmkey")
+
+	code, hostKeyOut, stderr := runCLI(t, "--format", "json", "tool", "auth.noise", "keygen", "--name", "HostAlpha", "--out", hostKey)
+	if code != 0 {
+		t.Fatalf("keygen host: %s", stderr)
+	}
+	var hostKeyDoc struct {
+		NodeID    string `json:"node_id"`
+		PublicKey string `json:"public_key"`
+	}
+	if err := json.Unmarshal([]byte(hostKeyOut), &hostKeyDoc); err != nil {
+		t.Fatal(err)
+	}
+
+	code, cliKeyOut, stderr := runCLI(t, "--format", "json", "tool", "auth.noise", "keygen", "--name", "ClientBeta", "--out", cliKey)
+	if code != 0 {
+		t.Fatalf("keygen cli: %s", stderr)
+	}
+	var cliKeyDoc struct {
+		NodeID    string `json:"node_id"`
+		PublicKey string `json:"public_key"`
+	}
+	if err := json.Unmarshal([]byte(cliKeyOut), &cliKeyDoc); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	hostProf := filepath.Join(dir, "host.jsonc")
+	if err := os.WriteFile(hostProf, []byte(`{
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+  "runtime": { "console": { "level": "error" }, "admin_ipc": { "enabled": false } },
+  "networks": [{
+    "id": "default",
+    "auth": {
+      "type": "auth.noise",
+      "config": {
+        "key_file": "./host.cwmkey",
+        "authorized_peers": [{ "name": "ClientBeta", "public_key": "`+cliKeyDoc.PublicKey+`" }]
+      }
+    },
+    "mux": {
+      "type": "mux.multipath",
+      "config": { "probe_warmup_interval": "30ms", "probe_warmup_count": 2, "probe_interval": "200ms" }
+    },
+    "path_policy": {
+      "type": "path.quality_hysteresis",
+      "config": { "min_probe_samples": 2 }
+    },
+    "inbounds": [{
+      "id": "tcp_in",
+      "tags": ["line-1", "primary"],
+      "transport": { "type": "transport.tcp", "config": { "listen": "`+hostAddr+`" } }
+    }]
+  }]
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cliProf := filepath.Join(dir, "client.jsonc")
+	if err := os.WriteFile(cliProf, []byte(`{
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+  "runtime": { "console": { "level": "error" }, "admin_ipc": { "enabled": false } },
+  "networks": [{
+    "id": "default",
+    "auth": {
+      "type": "auth.noise",
+      "config": {
+        "key_file": "./cli.cwmkey",
+        "trusted_hosts": [{ "name": "HostAlpha", "public_key": "`+hostKeyDoc.PublicKey+`" }]
+      }
+    },
+    "mux": {
+      "type": "mux.multipath",
+      "config": { "probe_warmup_interval": "30ms", "probe_warmup_count": 2, "probe_interval": "200ms" }
+    },
+    "path_policy": {
+      "type": "path.quality_hysteresis",
+      "config": { "min_probe_samples": 2 }
+    },
+    "upstreams": [{
+      "id": "main_host",
+      "bootstrap_candidates": [{
+        "id": "line_1",
+        "handler_type": "transport.tcp",
+        "tags": ["line-1", "primary"],
+        "spec": { "address": "`+hostAddr+`" }
+      }]
+    }]
+  }]
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run Host in text mode too so we verify inbound LinkMeta tags ([line-1,primary]) end-to-end!
+	hostCtx, cancelHost := context.WithCancel(context.Background())
+	var hostOut, hostErr syncBuffer
+	hostDone := make(chan int, 1)
+	go func() {
+		hostDone <- ExecuteArgsContext(hostCtx, []string{"up", "-c", hostProf}, strings.NewReader(""), &hostOut, &hostErr)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(hostOut.String(), "按 Ctrl+C 退出") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(hostOut.String(), "按 Ctrl+C 退出") {
+		cancelHost()
+		<-hostDone
+		t.Fatalf("host did not start: out=%s err=%s", hostOut.String(), hostErr.String())
+	}
+
+	cliCtx, cancelCli := context.WithCancel(context.Background())
+	var cliOut, cliErr syncBuffer
+	cliDone := make(chan int, 1)
+	go func() {
+		cliDone <- ExecuteArgsContext(cliCtx, []string{"up", "-c", cliProf}, strings.NewReader(""), &cliOut, &cliErr)
+	}()
+
+	deadline = time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		cTxt := cliOut.String()
+		hTxt := hostOut.String()
+		if strings.Contains(cTxt, "[OK] 已连接对端") && strings.Contains(cTxt, "[>>] 已切换到更优线路") &&
+			strings.Contains(hTxt, "[OK] 已连接对端") && strings.Contains(hTxt, "[>>] 已切换到更优线路") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	cancelCli()
+	if code := <-cliDone; code != 0 {
+		cancelHost()
+		<-hostDone
+		t.Fatalf("client text up exit=%d stderr=%s stdout=%s", code, cliErr.String(), cliOut.String())
+	}
+
+	wantCliPeer := "ClientBeta (" + cliKeyDoc.NodeID + ")"
+	// Wait briefly for host to observe client disconnect (Orphaned or SessionDown) with DisplayName (NodeID).
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(hostOut.String(), "[WARN] 与对端 "+wantCliPeer) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	cancelHost()
+	if code := <-hostDone; code != 0 {
+		t.Fatalf("host text up exit=%d stderr=%s stdout=%s", code, hostErr.String(), hostOut.String())
+	}
+
+	cliTxt := cliOut.String()
+	wantHostPeer := "HostAlpha (" + hostKeyDoc.NodeID + ")"
+	for _, want := range []string{
+		"[OK] 已连接对端 " + wantHostPeer,
+		"[>>] 已切换到更优线路 #",
+		"tcp:" + hostAddr,
+		"延迟 ",
+		"丢包 ",
+	} {
+		if !strings.Contains(cliTxt, want) {
+			t.Fatalf("client text console output missing %q:\n%s", want, cliTxt)
+		}
+	}
+
+	hostTxt := hostOut.String()
+	for _, want := range []string{
+		"[OK] 已连接对端 " + wantCliPeer,
+		"[>>] 已切换到更优线路 #",
+		"tcp:127.0.0.1:",
+		"[line-1,primary]",
+		"延迟 ",
+		"丢包 ",
+		"[WARN] 与对端 " + wantCliPeer,
+	} {
+		if !strings.Contains(hostTxt, want) {
+			t.Fatalf("host text console output missing %q:\n%s", want, hostTxt)
+		}
 	}
 }
 

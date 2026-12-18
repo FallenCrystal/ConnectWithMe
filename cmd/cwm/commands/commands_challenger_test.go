@@ -76,8 +76,19 @@ func TestChallenger_Bundle_CollisionsSameFileDisabledEntriesAndExit2(t *testing.
 	if err := os.MkdirAll(incDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	hostScriptName := func(osName string) string {
+		switch osName {
+		case "windows":
+			return "start-windows.bat"
+		case "darwin":
+			return "start-macos.command"
+		default:
+			return "start-linux.sh"
+		}
+	}(goruntime.GOOS)
+
 	incReadme := filepath.Join(incDir, "README.txt")
-	incScript := filepath.Join(incDir, "start-linux.sh")
+	incScript := filepath.Join(incDir, hostScriptName)
 	incCert := filepath.Join(incDir, "cert.pem")
 	_ = os.WriteFile(incReadme, []byte("custom-readme"), 0o644)
 	_ = os.WriteFile(incScript, []byte("custom-script"), 0o644)
@@ -171,7 +182,17 @@ func TestChallenger_Bundle_CollisionsSameFileDisabledEntriesAndExit2(t *testing.
 		t.Fatalf("bundle collision/samefile failed: code=%d stderr=%s stdout=%s", code, stderr, stdout)
 	}
 	bOut := assertValidJSONObject(t, "bundle success", stdout)
-	_ = bOut
+	if scriptsRaw, ok := bOut["scripts"].([]any); !ok || len(scriptsRaw) != 1 || scriptsRaw[0] != hostScriptName {
+		t.Fatalf("expected scripts=[%q] for single host platform %s, got %#v", hostScriptName, hostPlatform, bOut["scripts"])
+	}
+	for _, sName := range []string{"start-windows.bat", "start-macos.command", "start-linux.sh"} {
+		if sName == hostScriptName {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(outDir, sName)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected non-host startup script %s created for platform %s", sName, hostPlatform)
+		}
+	}
 
 	// SameFile assets must not be truncated.
 	gotKeyBytes, _ := os.ReadFile(inOutKey)
@@ -194,8 +215,8 @@ func TestChallenger_Bundle_CollisionsSameFileDisabledEntriesAndExit2(t *testing.
 	if b, err := os.ReadFile(filepath.Join(outDir, "1_README.txt")); err != nil || string(b) != "custom-readme" {
 		t.Fatalf("expected 1_README.txt, got err=%v", err)
 	}
-	if b, err := os.ReadFile(filepath.Join(outDir, "1_start-linux.sh")); err != nil || string(b) != "custom-script" {
-		t.Fatalf("expected 1_start-linux.sh, got err=%v", err)
+	if b, err := os.ReadFile(filepath.Join(outDir, "1_"+hostScriptName)); err != nil || string(b) != "custom-script" {
+		t.Fatalf("expected 1_%s, got err=%v", hostScriptName, err)
 	}
 
 	// Verify the three cert.pem files became cert.pem, 1_cert.pem, 2_cert.pem and profile.jsonc rewrote inb1 vs inb2 accurately.

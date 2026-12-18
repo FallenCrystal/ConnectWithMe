@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -331,6 +332,7 @@ func newUpCmd(opts *rootOptions) *cobra.Command {
 
 			exitCode := 0
 			var fatalNotice *fatalAuthNotice
+			textRenderer := newTextEventRenderer()
 
 		eventLoop:
 			for {
@@ -352,7 +354,7 @@ func newUpCmd(opts *rootOptions) *cobra.Command {
 					if opts.format == formatJSON {
 						_ = writeJSONLine(stdout, ev)
 					} else {
-						renderTextRuntimeEvent(stdout, ev, eng)
+						textRenderer.Render(stdout, ev, eng)
 					}
 				}
 			}
@@ -649,26 +651,83 @@ func printUpBanner(w io.Writer, version string, loadRes *config.LoadResult, snap
 	}
 }
 
+type peerNameKey struct {
+	network model.NetworkID
+	peer    model.NodeID
+}
+
+type textEventRenderer struct {
+	peerNames map[peerNameKey]string
+}
+
+func newTextEventRenderer() *textEventRenderer {
+	return &textEventRenderer{
+		peerNames: make(map[peerNameKey]string),
+	}
+}
+
+func (r *textEventRenderer) Render(w io.Writer, ev contract.RuntimeEvent, eng *runtime.EngineRuntime) {
+	var snap *runtime.EngineSnapshot
+	if eng != nil {
+		s := eng.Snapshot()
+		snap = &s
+	}
+	r.RenderWithSnapshot(w, ev, snap)
+}
+
+func (r *textEventRenderer) RenderWithSnapshot(w io.Writer, ev contract.RuntimeEvent, snap *runtime.EngineSnapshot) {
+	if snap != nil {
+		for _, n := range snap.Networks {
+			for _, s := range n.Sessions {
+				if s.Peer.NodeID != "" && s.Peer.DisplayName != "" {
+					r.peerNames[peerNameKey{network: n.ID, peer: s.Peer.NodeID}] = s.Peer.DisplayName
+				}
+			}
+		}
+	}
+	renderTextRuntimeEventWithSnapshot(w, ev, snap, r.peerNames)
+	if ev.Type == contract.EventSessionDown && ev.Peer != "" {
+		delete(r.peerNames, peerNameKey{network: ev.Network, peer: ev.Peer})
+	}
+}
+
 func renderTextRuntimeEvent(w io.Writer, ev contract.RuntimeEvent, eng *runtime.EngineRuntime) {
+	var snap *runtime.EngineSnapshot
+	if eng != nil {
+		s := eng.Snapshot()
+		snap = &s
+	}
+	renderTextRuntimeEventWithSnapshot(w, ev, snap, nil)
+}
+
+func renderTextRuntimeEventWithSnapshot(w io.Writer, ev contract.RuntimeEvent, snap *runtime.EngineSnapshot, cachedPeerNames map[peerNameKey]string) {
 	switch ev.Type {
 	case contract.EventSessionUp:
-		fmt.Fprintf(w, "[OK] 已连接对端 %s (链路 #%d)\n", ev.Peer, ev.LinkID)
+		peerLabel := formatPeerDisplay(snap, cachedPeerNames, ev.Network, ev.Peer)
+		if link, found := lookupLinkSnapshot(snap, ev.Network, ev.Peer, ev.LinkID); found {
+			fmt.Fprintf(w, "[OK] 已连接对端 %s (链路 #%d, %s)\n", peerLabel, ev.LinkID, formatLinkDetails(link))
+		} else {
+			fmt.Fprintf(w, "[OK] 已连接对端 %s (链路 #%d)\n", peerLabel, ev.LinkID)
+		}
 	case contract.EventPrimaryChanged:
 		if dec, ok := ev.Data.(contract.PathDecision); ok && dec.StreamPrimary != 0 {
-			if rtt, loss, found := lookupLinkMetrics(eng, ev.Network, ev.Peer, dec.StreamPrimary); found {
-				fmt.Fprintf(w, "[>>] 已切换到更优线路 #%d (延迟 %s, 丢包 %.1f%%)，连接未中断\n",
-					dec.StreamPrimary, rtt.Round(time.Millisecond), loss*100)
+			if link, found := lookupLinkSnapshot(snap, ev.Network, ev.Peer, dec.StreamPrimary); found {
+				fmt.Fprintf(w, "[>>] 已切换到更优线路 #%d (%s)，连接未中断\n",
+					dec.StreamPrimary, formatLinkDetails(link))
 			} else {
 				fmt.Fprintf(w, "[>>] 已切换到更优线路 #%d，连接未中断\n", dec.StreamPrimary)
 			}
 		}
 	case contract.EventSessionOrphaned:
-		fmt.Fprintf(w, "[WARN] 与对端 %s 的所有链路暂时中断，正在宽限期内重连…\n", ev.Peer)
+		peerLabel := formatPeerDisplay(snap, cachedPeerNames, ev.Network, ev.Peer)
+		fmt.Fprintf(w, "[WARN] 与对端 %s 的所有链路暂时中断，正在宽限期内重连…\n", peerLabel)
 	case contract.EventSessionDown:
-		fmt.Fprintf(w, "[WARN] 与对端 %s 的会话已关闭\n", ev.Peer)
+		peerLabel := formatPeerDisplay(snap, cachedPeerNames, ev.Network, ev.Peer)
+		fmt.Fprintf(w, "[WARN] 与对端 %s 的会话已关闭\n", peerLabel)
 	case contract.EventServiceCatalog:
 		if sd, ok := ev.Data.(model.ServiceDescriptor); ok {
-			fmt.Fprintf(w, "[OK] 服务 %s 已同步 (提供方 %s)\n", sd.ServiceID, sd.OwnerNode)
+			ownerLabel := formatPeerDisplay(snap, cachedPeerNames, ev.Network, sd.OwnerNode)
+			fmt.Fprintf(w, "[OK] 服务 %s 已同步 (提供方 %s)\n", sd.ServiceID, ownerLabel)
 		}
 	case contract.EventAuthRejected:
 		if are, ok := ev.Data.(contract.AuthRejectedEvent); ok {
@@ -689,11 +748,44 @@ func renderTextRuntimeEvent(w io.Writer, ev contract.RuntimeEvent, eng *runtime.
 	}
 }
 
-func lookupLinkMetrics(eng *runtime.EngineRuntime, netID model.NetworkID, peer model.NodeID, linkID model.LinkID) (time.Duration, float64, bool) {
-	if eng == nil {
-		return 0, 0, false
+func formatPeerDisplay(snap *runtime.EngineSnapshot, cachedPeerNames map[peerNameKey]string, netID model.NetworkID, peer model.NodeID) string {
+	if peer == "" {
+		return ""
 	}
-	snap := eng.Snapshot()
+	if name := lookupPeerDisplayName(snap, cachedPeerNames, netID, peer); name != "" {
+		return fmt.Sprintf("%s (%s)", name, peer)
+	}
+	return string(peer)
+}
+
+func lookupPeerDisplayName(snap *runtime.EngineSnapshot, cachedPeerNames map[peerNameKey]string, netID model.NetworkID, peer model.NodeID) string {
+	if snap != nil {
+		for _, n := range snap.Networks {
+			if netID != "" && n.ID != netID {
+				continue
+			}
+			if n.Local.NodeID == peer && n.Local.DisplayName != "" {
+				return n.Local.DisplayName
+			}
+			for _, s := range n.Sessions {
+				if s.Peer.NodeID == peer && s.Peer.DisplayName != "" {
+					return s.Peer.DisplayName
+				}
+			}
+		}
+	}
+	if cachedPeerNames != nil {
+		if name := cachedPeerNames[peerNameKey{network: netID, peer: peer}]; name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+func lookupLinkSnapshot(snap *runtime.EngineSnapshot, netID model.NetworkID, peer model.NodeID, linkID model.LinkID) (contract.LinkMetricsSnapshot, bool) {
+	if snap == nil || linkID == 0 {
+		return contract.LinkMetricsSnapshot{}, false
+	}
 	for _, n := range snap.Networks {
 		if n.ID != netID {
 			continue
@@ -704,10 +796,54 @@ func lookupLinkMetrics(eng *runtime.EngineRuntime, netID model.NetworkID, peer m
 			}
 			for _, l := range s.Links {
 				if l.LinkID == linkID {
-					return l.SmoothedRTT, l.LossRate, true
+					return l, true
 				}
 			}
 		}
 	}
-	return 0, 0, false
+	return contract.LinkMetricsSnapshot{}, false
+}
+
+func formatLinkRoute(meta *model.LinkMeta) string {
+	if meta == nil {
+		return ""
+	}
+	eff := meta.EffectiveRemote()
+	transport := eff.Transport
+	if transport == "" {
+		transport = meta.Local().Transport
+	}
+	effRemote := eff.String()
+
+	var route string
+	switch {
+	case transport != "" && effRemote != "":
+		if strings.HasPrefix(effRemote, transport+":") {
+			route = effRemote
+		} else {
+			route = transport + " " + effRemote
+		}
+	case effRemote != "":
+		route = effRemote
+	case transport != "":
+		route = transport
+	}
+
+	tags := meta.Tags()
+	if len(tags) > 0 {
+		tagPart := "[" + strings.Join(tags, ",") + "]"
+		if route != "" {
+			return route + " " + tagPart
+		}
+		return tagPart
+	}
+	return route
+}
+
+func formatLinkDetails(link contract.LinkMetricsSnapshot) string {
+	metrics := fmt.Sprintf("延迟 %s, 丢包 %.1f%%", link.SmoothedRTT.Round(time.Millisecond), link.LossRate*100)
+	if route := formatLinkRoute(link.Meta); route != "" {
+		return route + ", " + metrics
+	}
+	return metrics
 }
