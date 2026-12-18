@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 	"sync"
@@ -112,6 +113,8 @@ type Plugin struct {
 	cfg        ListenerConfig
 	instanceID string
 	host       contract.NetworkHost
+	logger     *slog.Logger
+	hostLogger *slog.Logger
 	entry      *listenerEntry
 }
 
@@ -122,14 +125,42 @@ func New() *Plugin {
 	}
 }
 
+func safeHostLogger(h contract.NetworkHost) (l *slog.Logger) {
+	if h == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			l = nil
+		}
+	}()
+	return h.Logger()
+}
+
+func (p *Plugin) getLogger() *slog.Logger {
+	p.mu.RLock()
+	l := p.logger
+	hl := p.hostLogger
+	p.mu.RUnlock()
+	if l != nil {
+		return l
+	}
+	if hl != nil {
+		return hl
+	}
+	return slog.Default()
+}
+
 func (p *Plugin) Type() string {
 	return PluginType
 }
 
 // BindNetworkHost binds the runtime NetworkHost.
 func (p *Plugin) BindNetworkHost(h contract.NetworkHost) {
+	hl := safeHostLogger(h)
 	p.mu.Lock()
 	p.host = h
+	p.hostLogger = hl
 	p.mu.Unlock()
 }
 
@@ -158,6 +189,9 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	p.mu.Lock()
 	p.cfg = cfg
 	p.instanceID = ctx.InstanceID
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
 	p.mu.Unlock()
 	return nil
 }
@@ -206,13 +240,26 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 	tbl.mu.Lock()
 	if _, exists := tbl.listeners[p.cfg.ChannelName]; exists {
 		tbl.mu.Unlock()
-		return fmt.Errorf("transport.loopback: channel %q already listening", p.cfg.ChannelName)
+		err := fmt.Errorf("transport.loopback: channel %q already listening", p.cfg.ChannelName)
+		p.loggerOrDefaultLocked().Error("transport.loopback listen failed", "local", "inproc://"+p.cfg.ChannelName, "err", err)
+		return err
 	}
 	tbl.listeners[p.cfg.ChannelName] = entry
 	tbl.mu.Unlock()
 
 	p.entry = entry
+	p.loggerOrDefaultLocked().Info("transport.loopback listener ready", "local", "inproc://"+p.cfg.ChannelName, "queue_depth", p.cfg.QueueDepth)
 	return nil
+}
+
+func (p *Plugin) loggerOrDefaultLocked() *slog.Logger {
+	if p.logger != nil {
+		return p.logger
+	}
+	if p.hostLogger != nil {
+		return p.hostLogger
+	}
+	return slog.Default()
 }
 
 // Close unregisters the loopback endpoint from the engine table.
@@ -234,6 +281,7 @@ func (p *Plugin) Close() error {
 		delete(tbl.listeners, entry.channelName)
 	}
 	tbl.mu.Unlock()
+	p.getLogger().Info("transport.loopback listener closed", "local", "inproc://"+entry.channelName)
 	return nil
 }
 
@@ -276,10 +324,14 @@ func (c *connector) Connect(ctx context.Context, _ model.NodeID, rawSpec any, _ 
 	entry, ok := tbl.listeners[spec.ChannelName]
 	tbl.mu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("transport.loopback: channel %q is not listening", spec.ChannelName)
+		err := fmt.Errorf("transport.loopback: channel %q is not listening", spec.ChannelName)
+		c.plugin.getLogger().Debug("transport.loopback connect failed", "remote", "inproc://"+spec.ChannelName, "err", err)
+		return nil, err
 	}
 	if err := entry.ctx.Err(); err != nil {
-		return nil, fmt.Errorf("transport.loopback: listener for %q closed: %w", spec.ChannelName, err)
+		err = fmt.Errorf("transport.loopback: listener for %q closed: %w", spec.ChannelName, err)
+		c.plugin.getLogger().Debug("transport.loopback connect failed", "remote", "inproc://"+spec.ChannelName, "err", err)
+		return nil, err
 	}
 
 	qDepth := entry.queueDepth
@@ -323,6 +375,8 @@ func (c *connector) Connect(ctx context.Context, _ model.NodeID, rawSpec any, _ 
 	outLink := &rawLink{meta: outMeta, packet: clientCarrier}
 	inLink := &rawLink{meta: inMeta, packet: serverCarrier}
 
+	c.plugin.getLogger().Debug("transport.loopback connected",
+		"direction", "outbound", "remote", ep.String())
 	go entry.handler(entry.ctx, inLink)
 	return outLink, nil
 }

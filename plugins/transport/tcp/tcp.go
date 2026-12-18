@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"strconv"
@@ -132,6 +133,8 @@ type Plugin struct {
 	cfg        ListenerConfig
 	instanceID string
 	host       contract.NetworkHost
+	logger     *slog.Logger
+	hostLogger *slog.Logger
 
 	ln        net.Listener
 	closeOnce sync.Once
@@ -147,14 +150,42 @@ func New() *Plugin {
 	}
 }
 
+func safeHostLogger(h contract.NetworkHost) (l *slog.Logger) {
+	if h == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			l = nil
+		}
+	}()
+	return h.Logger()
+}
+
+func (p *Plugin) getLogger() *slog.Logger {
+	p.mu.RLock()
+	l := p.logger
+	hl := p.hostLogger
+	p.mu.RUnlock()
+	if l != nil {
+		return l
+	}
+	if hl != nil {
+		return hl
+	}
+	return slog.Default()
+}
+
 func (p *Plugin) Type() string {
 	return PluginType
 }
 
 // BindNetworkHost binds the runtime NetworkHost.
 func (p *Plugin) BindNetworkHost(h contract.NetworkHost) {
+	hl := safeHostLogger(h)
 	p.mu.Lock()
 	p.host = h
+	p.hostLogger = hl
 	p.mu.Unlock()
 }
 
@@ -180,6 +211,9 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	p.mu.Lock()
 	p.cfg = cfg
 	p.instanceID = ctx.InstanceID
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
 	p.mu.Unlock()
 	return nil
 }
@@ -203,10 +237,15 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		p.mu.Unlock()
+		p.getLogger().Error("transport.tcp listen failed", "local", cfg.Listen, "err", err)
 		return err
 	}
 	p.ln = ln
 	p.mu.Unlock()
+
+	logger := p.getLogger()
+	listenAddr := ln.Addr().String()
+	logger.Info("transport.tcp listener ready", "local", listenAddr)
 
 	p.wg.Add(1)
 	go func() {
@@ -219,6 +258,13 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
+				select {
+				case <-p.closedCh:
+				default:
+					if ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+						logger.Warn("transport.tcp accept failed", "local", listenAddr, "err", err)
+					}
+				}
 				return
 			}
 			if tc, ok := conn.(*net.TCPConn); ok {
@@ -247,6 +293,8 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 				CostWeight:        100,
 			}
 			meta := model.NewLinkMeta(model.DirectionInbound, sourceID, localEP, remoteEP, caps)
+			logger.Debug("transport.tcp accepted inbound link",
+				"direction", "inbound", "local", localEP.String(), "immediate_remote", remoteEP.String())
 			link := &rawLink{meta: meta, stream: conn}
 			go handler(ctx, link)
 		}
@@ -268,16 +316,21 @@ func (p *Plugin) Addr() net.Addr {
 // Close closes the TCP listener and waits for the accept loop to exit.
 func (p *Plugin) Close() error {
 	var err error
+	var closedAddr string
 	p.closeOnce.Do(func() {
 		close(p.closedCh)
 		p.mu.RLock()
 		ln := p.ln
 		p.mu.RUnlock()
 		if ln != nil {
+			closedAddr = ln.Addr().String()
 			err = ln.Close()
 		}
 	})
 	p.wg.Wait()
+	if closedAddr != "" {
+		p.getLogger().Info("transport.tcp listener closed", "local", closedAddr)
+	}
 	return err
 }
 
@@ -357,6 +410,8 @@ func (c *connector) Connect(ctx context.Context, _ model.NodeID, rawSpec any, ra
 
 	stream, localEP, immediateRemote, err := ob.DialStream(dialCtx, target)
 	if err != nil {
+		c.plugin.getLogger().Debug("transport.tcp outbound dial failed",
+			"direction", "outbound", "remote", spec.Address, "outbound", localOpts.Outbound, "err", err)
 		return nil, err
 	}
 
@@ -370,6 +425,8 @@ func (c *connector) Connect(ctx context.Context, _ model.NodeID, rawSpec any, ra
 		CostWeight:        100,
 	}
 	meta := model.NewLinkMeta(model.DirectionOutbound, PluginType, localEP, immediateRemote, caps)
+	c.plugin.getLogger().Debug("transport.tcp outbound link connected",
+		"direction", "outbound", "local", localEP.String(), "immediate_remote", immediateRemote.String(), "remote", spec.Address)
 	return &rawLink{meta: meta, stream: stream}, nil
 }
 

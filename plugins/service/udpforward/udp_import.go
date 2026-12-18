@@ -69,6 +69,7 @@ type ImportPlugin struct {
 	listenOnce sync.Once
 	listenErr  error
 	pc         *net.UDPConn
+	announced  bool
 
 	runCtx context.Context
 	cancel context.CancelFunc
@@ -270,6 +271,7 @@ func (p *ImportPlugin) ensureListening() error {
 			return
 		}
 		p.pc = pc
+		p.announced = true
 		p.wg.Add(1)
 		p.mu.Unlock()
 
@@ -280,9 +282,17 @@ func (p *ImportPlugin) ensureListening() error {
 				Value:     addrStr,
 				Transport: "udp",
 			})
+			p.mu.Lock()
+			stoppedNow := p.stopped
+			p.mu.Unlock()
+			if stoppedNow {
+				if revoker, ok := h.(interface{ RevokeLocalEndpoint(string) }); ok {
+					revoker.RevokeLocalEndpoint("listen")
+				}
+			}
 		}
 		if logger != nil {
-			logger.Info("udp_import listening", "service_id", cfg.ServiceID, "listen", addrStr)
+			logger.Info("udp_import listening", "service_id", cfg.ServiceID, "local", addrStr)
 		}
 
 		go p.readLoop(runCtx, pc)
@@ -292,10 +302,19 @@ func (p *ImportPlugin) ensureListening() error {
 
 func (p *ImportPlugin) readLoop(ctx context.Context, pc *net.UDPConn) {
 	defer p.wg.Done()
+	localAddr := pc.LocalAddr().String()
 	buf := make([]byte, maxUDPPacketSize)
 	for {
 		n, clientAddr, err := pc.ReadFromUDPAddrPort(buf)
 		if err != nil {
+			p.mu.Lock()
+			stopped := p.stopped
+			logger := p.logger
+			serviceID := p.cfg.ServiceID
+			p.mu.Unlock()
+			if !stopped && ctx.Err() == nil && logger != nil {
+				logger.Warn("service.udp_import read failed", "service_id", serviceID, "local", localAddr, "err", err)
+			}
 			return
 		}
 
@@ -378,7 +397,8 @@ func (p *ImportPlugin) runClientSession(sess *udpClientSession, pc *net.UDPConn)
 	})
 	if err != nil {
 		if logger != nil {
-			logger.Debug("udp_import OpenServiceChannel failed", "service_id", cfg.ServiceID, "client", sess.addr, "err", err)
+			logger.Debug("udp_import OpenServiceChannel failed",
+				"service_id", cfg.ServiceID, "remote", sess.addr.String(), "err", err)
 		}
 		p.removeClientSession(sess)
 		return
@@ -393,6 +413,10 @@ func (p *ImportPlugin) runClientSession(sess *udpClientSession, pc *net.UDPConn)
 		return
 	}
 	sess.setChannel(ch)
+	if logger != nil {
+		logger.Debug("service.udp_import opened client session",
+			"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "remote", sess.addr.String())
+	}
 
 	readDone := make(chan struct{})
 	go func() {
@@ -448,8 +472,16 @@ loop:
 	p.removeClientSession(sess)
 	if timedOut {
 		_ = ch.Reset(resetCodeIdleTimeout)
+		if logger != nil {
+			logger.Debug("service.udp_import client session timed out",
+				"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "remote", sess.addr.String(), "reason", "idle_timeout")
+		}
 	} else {
 		_ = ch.Close()
+		if logger != nil {
+			logger.Debug("service.udp_import client session closed",
+				"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "remote", sess.addr.String(), "reason", "closed")
+		}
 	}
 	sess.cancel()
 	<-readDone
@@ -474,6 +506,11 @@ func (p *ImportPlugin) Stop(ctx context.Context) error {
 	p.stopped = true
 	pc := p.pc
 	p.pc = nil
+	announced := p.announced
+	p.announced = false
+	h := p.host
+	logger := p.logger
+	serviceID := p.cfg.ServiceID
 	unsub := p.unsub
 	p.unsub = nil
 	cancel := p.cancel
@@ -489,6 +526,14 @@ func (p *ImportPlugin) Stop(ctx context.Context) error {
 	if pc != nil {
 		_ = pc.Close()
 	}
+	if h != nil && (announced || pc != nil) {
+		if revoker, ok := h.(interface{ RevokeLocalEndpoint(string) }); ok {
+			revoker.RevokeLocalEndpoint("listen")
+			if logger != nil {
+				logger.Debug("service.udp_import revoked local endpoint", "service_id", serviceID, "name", "listen")
+			}
+		}
+	}
 
 	p.clientsMu.Lock()
 	sessions := make([]*udpClientSession, 0, len(p.clients))
@@ -499,6 +544,10 @@ func (p *ImportPlugin) Stop(ctx context.Context) error {
 	for _, sess := range sessions {
 		sess.cancel()
 		sess.closeChannel()
+	}
+
+	if logger != nil {
+		logger.Info("service.udp_import stopped", "service_id", serviceID, "closed_sessions", len(sessions))
 	}
 
 	done := make(chan struct{})

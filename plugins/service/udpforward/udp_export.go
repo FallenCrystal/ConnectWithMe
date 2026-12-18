@@ -126,6 +126,12 @@ func (p *ExportPlugin) Start(ctx context.Context) error {
 
 	unpub, err := h.PublishService(desc, codecs, p.acceptChannel)
 	if err != nil {
+		p.mu.Lock()
+		logger := p.logger
+		p.mu.Unlock()
+		if logger != nil {
+			logger.Error("service.udp_export publish failed", "service_id", cfg.ServiceID, "target", cfg.Target, "err", err)
+		}
 		cancel()
 		return err
 	}
@@ -139,7 +145,11 @@ func (p *ExportPlugin) Start(ctx context.Context) error {
 	}
 	p.unpublish = unpub
 	p.started = true
+	logger := p.logger
 	p.mu.Unlock()
+	if logger != nil {
+		logger.Info("service.udp_export published service", "service_id", cfg.ServiceID, "target", cfg.Target)
+	}
 	return nil
 }
 
@@ -160,7 +170,8 @@ func (p *ExportPlugin) acceptChannel(_ context.Context, ch contract.Channel) {
 	raddr, err := net.ResolveUDPAddr("udp", cfg.Target)
 	if err != nil {
 		if logger != nil {
-			logger.Debug("udp_export resolve target failed", "service_id", cfg.ServiceID, "target", cfg.Target, "err", err)
+			logger.Debug("udp_export resolve target failed",
+				"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "target", cfg.Target, "err", err)
 		}
 		_ = ch.Reset(resetCodeTargetUnreachable)
 		return
@@ -168,10 +179,16 @@ func (p *ExportPlugin) acceptChannel(_ context.Context, ch contract.Channel) {
 	conn, err := net.DialUDP("udp", nil, raddr)
 	if err != nil {
 		if logger != nil {
-			logger.Debug("udp_export dial target failed", "service_id", cfg.ServiceID, "target", cfg.Target, "err", err)
+			logger.Debug("udp_export dial target failed",
+				"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "target", cfg.Target, "err", err)
 		}
 		_ = ch.Reset(resetCodeTargetUnreachable)
 		return
+	}
+
+	if logger != nil {
+		logger.Debug("service.udp_export accepted channel",
+			"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "target", cfg.Target)
 	}
 
 	sessCtx, sessCancel := context.WithCancel(runCtx)
@@ -275,6 +292,13 @@ func (p *ExportPlugin) acceptChannel(_ context.Context, ch contract.Channel) {
 	_ = conn.Close()
 	if !timedOut.Load() {
 		_ = ch.Close()
+		if logger != nil {
+			logger.Debug("service.udp_export session closed",
+				"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "reason", "closed")
+		}
+	} else if logger != nil {
+		logger.Debug("service.udp_export session timed out",
+			"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "reason", "idle_timeout")
 	}
 }
 
@@ -289,6 +313,8 @@ func (p *ExportPlugin) Stop(ctx context.Context) error {
 	p.unpublish = nil
 	cancel := p.cancel
 	p.cancel = nil
+	logger := p.logger
+	serviceID := p.cfg.ServiceID
 	p.mu.Unlock()
 
 	if unpub != nil {
@@ -309,6 +335,10 @@ func (p *ExportPlugin) Stop(ctx context.Context) error {
 		r.cancel()
 		_ = r.conn.Close()
 		_ = r.ch.Close()
+	}
+
+	if logger != nil {
+		logger.Info("service.udp_export stopped", "service_id", serviceID, "closed_sessions", len(relays))
 	}
 
 	done := make(chan struct{})

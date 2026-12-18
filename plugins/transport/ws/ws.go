@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -143,6 +144,8 @@ type Plugin struct {
 	cfg        ListenerConfig
 	instanceID string
 	host       contract.NetworkHost
+	logger     *slog.Logger
+	hostLogger *slog.Logger
 
 	ln        net.Listener
 	srv       *http.Server
@@ -157,14 +160,42 @@ func New() *Plugin {
 	}
 }
 
+func safeHostLogger(h contract.NetworkHost) (l *slog.Logger) {
+	if h == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			l = nil
+		}
+	}()
+	return h.Logger()
+}
+
+func (p *Plugin) getLogger() *slog.Logger {
+	p.mu.RLock()
+	l := p.logger
+	hl := p.hostLogger
+	p.mu.RUnlock()
+	if l != nil {
+		return l
+	}
+	if hl != nil {
+		return hl
+	}
+	return slog.Default()
+}
+
 func (p *Plugin) Type() string {
 	return PluginType
 }
 
 // BindNetworkHost binds the runtime NetworkHost.
 func (p *Plugin) BindNetworkHost(h contract.NetworkHost) {
+	hl := safeHostLogger(h)
 	p.mu.Lock()
 	p.host = h
+	p.hostLogger = hl
 	p.mu.Unlock()
 }
 
@@ -199,6 +230,9 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	p.mu.Lock()
 	p.cfg = cfg
 	p.instanceID = ctx.InstanceID
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
 	p.mu.Unlock()
 	return nil
 }
@@ -222,8 +256,18 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		p.mu.Unlock()
+		p.getLogger().Error("transport.ws listen failed", "local", cfg.Listen, "err", err)
 		return err
 	}
+
+	logger := p.logger
+	if logger == nil {
+		logger = p.hostLogger
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	listenAddr := ln.Addr().String()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(cfg.Path, func(w http.ResponseWriter, r *http.Request) {
@@ -231,13 +275,15 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 			InsecureSkipVerify: true,
 		})
 		if err != nil {
+			logger.Debug("transport.ws upgrade failed",
+				"immediate_remote", r.RemoteAddr, "path", cfg.Path, "err", err)
 			return
 		}
 		wsConn.SetReadLimit(int64(cfg.MaxMessageBytes))
 
 		localEP := model.EndpointDesc{
 			Kind:      model.EndpointKindIP,
-			Value:     ln.Addr().String(),
+			Value:     listenAddr,
 			Transport: "ws",
 		}
 		remoteKind := model.EndpointKindHostPort
@@ -259,6 +305,9 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 		meta.SetClaim("transport.ws.host", r.Host)
 		meta.SetClaim("transport.ws.uri", r.RequestURI)
 
+		logger.Debug("transport.ws accepted inbound link",
+			"direction", "inbound", "local", localEP.String(), "immediate_remote", remoteEP.String())
+
 		carrier := newWSCarrier(wsConn, cfg.MaxMessageBytes)
 		link := &rawLink{meta: meta, packet: carrier}
 		// Pass listener ctx (not r.Context(), which HTTP server cancels when ServeHTTP returns).
@@ -273,6 +322,8 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 	p.srv = srv
 	p.mu.Unlock()
 
+	logger.Info("transport.ws listener ready", "local", listenAddr, "path", cfg.Path)
+
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -280,7 +331,9 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 			_ = srv.Close()
 		})
 		defer stopCtx()
-		_ = srv.Serve(ln)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
+			logger.Warn("transport.ws http server exited unexpectedly", "local", listenAddr, "err", err)
+		}
 	}()
 
 	return nil
@@ -299,11 +352,15 @@ func (p *Plugin) Addr() net.Addr {
 // Close shuts down the WebSocket HTTP listener.
 func (p *Plugin) Close() error {
 	var err error
+	var closedAddr string
 	p.closeOnce.Do(func() {
 		p.mu.RLock()
 		srv := p.srv
 		ln := p.ln
 		p.mu.RUnlock()
+		if ln != nil {
+			closedAddr = ln.Addr().String()
+		}
 		if srv != nil {
 			err = srv.Close()
 		} else if ln != nil {
@@ -311,6 +368,9 @@ func (p *Plugin) Close() error {
 		}
 	})
 	p.wg.Wait()
+	if closedAddr != "" {
+		p.getLogger().Info("transport.ws listener closed", "local", closedAddr)
+	}
 	return err
 }
 
@@ -430,6 +490,8 @@ func (c *connector) Connect(ctx context.Context, _ model.NodeID, rawSpec any, ra
 		Host:       hostOverride,
 	})
 	if err != nil {
+		c.plugin.getLogger().Debug("transport.ws outbound dial failed",
+			"direction", "outbound", "remote", parsedURL.String(), "outbound", localOpts.Outbound, "err", err)
 		return nil, err
 	}
 	wsConn.SetReadLimit(defaultMaxMessageBytes)
@@ -448,6 +510,8 @@ func (c *connector) Connect(ctx context.Context, _ model.NodeID, rawSpec any, ra
 	}
 	meta := model.NewLinkMeta(model.DirectionOutbound, PluginType, localEP, remoteEP, caps)
 	carrier := newWSCarrier(wsConn, defaultMaxMessageBytes)
+	c.plugin.getLogger().Debug("transport.ws outbound link connected",
+		"direction", "outbound", "local", localEP.String(), "immediate_remote", remoteEP.String(), "remote", parsedURL.String())
 	return &rawLink{meta: meta, packet: carrier}, nil
 }
 

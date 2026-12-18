@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -79,14 +81,16 @@ func (c *Config) Validate() error {
 
 // Plugin implements contract.LinkDecoratorPlugin for HTTP forwarding headers.
 type Plugin struct {
-	mu  sync.RWMutex
-	cfg Config
+	mu     sync.RWMutex
+	cfg    Config
+	logger *slog.Logger
 }
 
 // New creates a new decorator.http_forwarded instance.
 func New() *Plugin {
 	return &Plugin{
-		cfg: *defaultConfig(),
+		cfg:    *defaultConfig(),
+		logger: slog.Default(),
 	}
 }
 
@@ -94,8 +98,7 @@ func (p *Plugin) Type() string {
 	return PluginType
 }
 
-// Provision validates and stores Config.
-func (p *Plugin) Provision(_ contract.ProvisionContext, rawCfg any) error {
+func parseAndValidateConfig(rawCfg any) (Config, error) {
 	var cfg Config
 	switch v := rawCfg.(type) {
 	case nil:
@@ -109,21 +112,61 @@ func (p *Plugin) Provision(_ contract.ProvisionContext, rawCfg any) error {
 	case Config:
 		cfg = v
 	default:
-		return fmt.Errorf("decorator.http_forwarded: unexpected config type %T", rawCfg)
+		return Config{}, fmt.Errorf("decorator.http_forwarded: unexpected config type %T", rawCfg)
 	}
 	if len(cfg.HeaderPriority) == 0 {
 		cfg.HeaderPriority = append([]string(nil), defaultHeaderPriority...)
+	} else {
+		cfg.HeaderPriority = slices.Clone(cfg.HeaderPriority)
 	}
+	cfg.TrustedCIDRs = slices.Clone(cfg.TrustedCIDRs)
 	if cfg.UntrustedAction == "" {
 		cfg.UntrustedAction = ActionIgnore
 	}
 	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Provision validates and stores Config.
+func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, err := parseAndValidateConfig(rawCfg)
+	if err != nil {
 		return err
 	}
 
 	p.mu.Lock()
 	p.cfg = cfg
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
 	p.mu.Unlock()
+	return nil
+}
+
+// Reload atomically validates and applies updated HTTP forwarding header settings.
+func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, err := parseAndValidateConfig(rawCfg)
+	if err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	p.cfg = cfg
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
+	logger := p.logger
+	p.mu.Unlock()
+
+	if logger != nil {
+		logger.Info("decorator.http_forwarded reloaded",
+			"trusted_cidrs_count", len(cfg.TrustedCIDRs),
+			"untrusted_action", cfg.UntrustedAction,
+			"header_priority", cfg.HeaderPriority,
+		)
+	}
 	return nil
 }
 
@@ -151,20 +194,32 @@ func (p *Plugin) Decorate(ctx context.Context, link contract.RawLink) (contract.
 
 	p.mu.RLock()
 	cfg := p.cfg
+	logger := p.logger
 	p.mu.RUnlock()
+	if logger == nil {
+		logger = slog.Default()
+	}
 
-	remoteAddr, ok := link.Meta().EffectiveRemote().TryAddr()
+	effRemote := link.Meta().EffectiveRemote()
+	immRemote := link.Meta().ImmediateRemote()
+	remoteAddr, ok := effRemote.TryAddr()
 	if !ok || !cidrsContains(cfg.TrustedCIDRs, remoteAddr) {
 		if cfg.UntrustedAction == ActionReject {
+			logger.Warn("decorator.http_forwarded rejected untrusted proxy source",
+				"remote", effRemote.String(), "immediate_remote", immRemote.String(), "reason", "untrusted_source")
 			return nil, contract.ErrUntrustedProxySource
 		}
+		logger.Warn("decorator.http_forwarded ignored forwarding headers from untrusted source",
+			"remote", effRemote.String(), "immediate_remote", immRemote.String(), "reason", "untrusted_source")
 		return link, nil
 	}
 
 	var chain []hopNode
+	var matchedHdr string
 	for _, hdrName := range cfg.HeaderPriority {
 		chain = extractHeaderChain(headers, hdrName)
 		if len(chain) > 0 {
+			matchedHdr = hdrName
 			break
 		}
 	}
@@ -192,19 +247,24 @@ func (p *Plugin) Decorate(ctx context.Context, link contract.RawLink) (contract.
 		chosen = chain[0].addr
 	}
 	if !chosen.IsValid() {
+		logger.Debug("decorator.http_forwarded could not extract valid client IP from header",
+			"remote", effRemote.String(), "header", matchedHdr, "reason", "unparseable_chain")
 		return link, nil
 	}
 
-	link.Meta().AppendObservation(model.ObservedEndpoint{
+	obs := model.ObservedEndpoint{
 		Endpoint: model.EndpointDesc{
 			Kind:      model.EndpointKindIP,
 			Value:     chosen.Unmap().String(),
-			Transport: link.Meta().ImmediateRemote().Transport,
+			Transport: immRemote.Transport,
 		},
 		Verified:       true,
 		VerifierPlugin: PluginType,
 		ObservedAt:     time.Now(),
-	})
+	}
+	link.Meta().AppendObservation(obs)
+	logger.Debug("decorator.http_forwarded verified source endpoint",
+		"remote", obs.Endpoint.String(), "immediate_remote", immRemote.String(), "header", matchedHdr)
 	return link, nil
 }
 
