@@ -220,6 +220,20 @@ type PacketAddr interface {
 	Endpoint() model.EndpointDesc
 }
 
+// ObservedPacketAddr is optionally implemented by PacketAddr values produced by
+// PacketSocket-wrapping outbound plugins (e.g., UDP PROXY Protocol v2) that have verified
+// an upstream source hop against trusted_cidrs while preserving Endpoint() as the raw immediate hop.
+type ObservedPacketAddr interface {
+	PacketAddr
+	Observations() []model.ObservedEndpoint
+}
+
+// PacketSocketWriter is optionally implemented by SharedPacketSocket to allow direct
+// concurrent datagram transmission without registering a dummy receive subscription.
+type PacketSocketWriter interface {
+	WriteTo(p []byte, to PacketAddr) (int, error)
+}
+
 // PacketSocket is created by OutboundPlugin.ListenPacket.
 type PacketSocket interface {
 	ReadFrom(p []byte) (n int, from PacketAddr, err error)

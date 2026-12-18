@@ -126,6 +126,13 @@ type Stopper interface {
 	Stop(ctx context.Context) error
 }
 
+// Reloadable is optionally implemented by plugins supporting atomic live configuration updates
+// without stopping the plugin instance. Implementations MUST validate and load all external
+// resources before mutating internal state; returning a non-nil error MUST leave prior state intact.
+type Reloadable interface {
+	Reload(ctx ProvisionContext, cfg any) error
+}
+
 // --- Optional Stage 7 Semantic-Inspection Interfaces ---
 
 // OutboundRef describes a reference to an outbound plugin instance and required capabilities.

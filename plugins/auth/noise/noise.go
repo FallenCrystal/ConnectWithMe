@@ -137,7 +137,7 @@ type rosterEntry struct {
 	AllowRelay      bool     `json:"allow_relay"`
 }
 
-// Plugin implements contract.AuthenticatorPlugin, Provisioner, HostBinder, Starter, Stopper.
+// Plugin implements contract.AuthenticatorPlugin, Provisioner, Reloadable, HostBinder, Starter, Stopper.
 type Plugin struct {
 	mu           sync.RWMutex
 	cfg          Config
@@ -147,32 +147,37 @@ type Plugin struct {
 	localPub     [32]byte
 	localIdent   model.PeerIdentity
 	provisioned  bool
-	staticPeers  map[model.NodeID]peerRecord
-	trustedList  []peerRecord
-	authPeerList []peerRecord
-	rosterPeers  map[model.NodeID]peerRecord
-	rosterVer    map[model.NodeID]uint64
-	localRosterV uint64
+	staticPeers    map[model.NodeID]peerRecord
+	trustedList    []peerRecord
+	authPeerList   []peerRecord
+	rosterByAnchor map[model.NodeID]map[model.NodeID]peerRecord
+	rosterPeers    map[model.NodeID]peerRecord
+	rosterVer      map[model.NodeID]uint64
+	localRosterV   uint64
 
 	replay *replayGuard
 
 	runMu      sync.Mutex
 	started    bool
+	runCtx     context.Context
 	unregSig   func()
 	unsubEv    func()
 	cancelFunc context.CancelFunc
 	wg         sync.WaitGroup
 }
 
+var _ contract.Reloadable = (*Plugin)(nil)
+
 // New creates a new auth.noise plugin instance.
 func New() *Plugin {
 	return &Plugin{
-		cfg:         *defaultConfig(),
-		logger:      slog.Default(),
-		staticPeers: make(map[model.NodeID]peerRecord),
-		rosterPeers: make(map[model.NodeID]peerRecord),
-		rosterVer:   make(map[model.NodeID]uint64),
-		replay:      newReplayGuard(time.Now),
+		cfg:            *defaultConfig(),
+		logger:         slog.Default(),
+		staticPeers:    make(map[model.NodeID]peerRecord),
+		rosterByAnchor: make(map[model.NodeID]map[model.NodeID]peerRecord),
+		rosterPeers:    make(map[model.NodeID]peerRecord),
+		rosterVer:      make(map[model.NodeID]uint64),
+		replay:         newReplayGuard(time.Now),
 	}
 }
 
@@ -187,8 +192,18 @@ func (p *Plugin) BindNetworkHost(h contract.NetworkHost) {
 	p.mu.Unlock()
 }
 
-// Provision loads the local .cwmkey and builds the static peer authorization table.
-func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+type preparedAuthState struct {
+	cfg         Config
+	logger      *slog.Logger
+	priv        [32]byte
+	pub         [32]byte
+	localIdent  model.PeerIdentity
+	staticMap   map[model.NodeID]peerRecord
+	trustedList []peerRecord
+	authList    []peerRecord
+}
+
+func prepareAuthState(ctx contract.ProvisionContext, rawCfg any, fallbackLogger *slog.Logger) (*preparedAuthState, error) {
 	var cfg Config
 	switch v := rawCfg.(type) {
 	case nil:
@@ -202,16 +217,19 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	case Config:
 		cfg = v
 	default:
-		return fmt.Errorf("auth.noise: unexpected config type %T", rawCfg)
+		return nil, fmt.Errorf("auth.noise: unexpected config type %T", rawCfg)
 	}
 	if cfg.HandshakeTimeout == 0 {
 		cfg.HandshakeTimeout = schema.Duration(defaultHandshakeTimeout)
 	}
 	if err := cfg.Validate(); err != nil {
-		return err
+		return nil, err
 	}
 
 	logger := ctx.Logger
+	if logger == nil {
+		logger = fallbackLogger
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -226,10 +244,10 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	keyPath := resolve(cfg.KeyFile)
 	priv, pub, keyName, mode, err := LoadKeyFile(keyPath)
 	if err != nil {
-		return contract.WrapAuthError("bad_credentials", err)
+		return nil, contract.WrapAuthError("bad_credentials", err)
 	}
 	if runtime.GOOS != "windows" && mode&0o077 != 0 {
-		logger.Warn("node key file permissions are too open; recommend 0600", "path", keyPath, "mode", fmt.Sprintf("%04o", mode))
+		logger.Warn("node key file permissions are too open; recommend 0600", "key_file", keyPath, "mode", fmt.Sprintf("%04o", mode))
 	}
 
 	localNodeID := DeriveNodeID(pub)
@@ -244,7 +262,7 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 		extPath := resolve(cfg.AuthorizedPeersFile)
 		extEntries, err := loadPeersFile(extPath)
 		if err != nil {
-			return contract.WrapAuthError("bad_credentials", err)
+			return nil, contract.WrapAuthError("bad_credentials", err)
 		}
 		allAuthPeers = append(allAuthPeers, extEntries...)
 	}
@@ -257,10 +275,10 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	for _, e := range cfg.TrustedHosts {
 		pPub, err := DecodeKey(e.PublicKey)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if seenPub[pPub] {
-			return fmt.Errorf("auth.noise: duplicate public key for %q", e.Name)
+			return nil, fmt.Errorf("auth.noise: duplicate public key for %q", e.Name)
 		}
 		seenPub[pPub] = true
 		nid := DeriveNodeID(pPub)
@@ -285,10 +303,10 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	for _, e := range allAuthPeers {
 		pPub, err := DecodeKey(e.PublicKey)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if seenPub[pPub] {
-			return fmt.Errorf("auth.noise: duplicate public key for %q", e.Name)
+			return nil, fmt.Errorf("auth.noise: duplicate public key for %q", e.Name)
 		}
 		seenPub[pPub] = true
 		nid := DeriveNodeID(pPub)
@@ -310,19 +328,207 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 		authList = append(authList, rec)
 	}
 
+	return &preparedAuthState{
+		cfg:         cfg,
+		logger:      logger,
+		priv:        priv,
+		pub:         pub,
+		localIdent:  localIdent,
+		staticMap:   staticMap,
+		trustedList: trustedList,
+		authList:    authList,
+	}, nil
+}
+
+// Provision loads the local .cwmkey and builds the static peer authorization table.
+func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+	st, err := prepareAuthState(ctx, rawCfg, nil)
+	if err != nil {
+		return err
+	}
+
 	p.mu.Lock()
-	p.cfg = cfg
-	p.logger = logger
-	p.localPriv = priv
-	p.localPub = pub
-	p.localIdent = localIdent
-	p.staticPeers = staticMap
-	p.trustedList = trustedList
-	p.authPeerList = authList
+	p.cfg = st.cfg
+	p.logger = st.logger
+	p.localPriv = st.priv
+	p.localPub = st.pub
+	p.localIdent = st.localIdent
+	p.staticPeers = st.staticMap
+	p.trustedList = st.trustedList
+	p.authPeerList = st.authList
+	p.rosterByAnchor = make(map[model.NodeID]map[model.NodeID]peerRecord)
+	p.rosterPeers = make(map[model.NodeID]peerRecord)
+	p.rosterVer = make(map[model.NodeID]uint64)
 	p.localRosterV++
 	p.provisioned = true
 	p.mu.Unlock()
+
+	st.logger.Info("auth.noise provisioned",
+		"peer", st.localIdent.NodeID,
+		"public_key", EncodeKey(st.pub),
+		"trusted_hosts", len(st.trustedList),
+		"authorized_peers", len(st.authList))
 	return nil
+}
+
+// Reload atomically reloads key_file, authorized_peers, authorized_peers_file, trusted_hosts,
+// roster settings, and handshake_timeout. If the derived local NodeID changed, returns
+// contract.ErrReloadRequiresRestart without mutating state.
+func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
+	p.mu.RLock()
+	curLogger := p.logger
+	wasProvisioned := p.provisioned
+	curNodeID := p.localIdent.NodeID
+	p.mu.RUnlock()
+
+	st, err := prepareAuthState(ctx, rawCfg, curLogger)
+	if err != nil {
+		return err
+	}
+	if wasProvisioned && st.localIdent.NodeID != curNodeID {
+		st.logger.Warn("auth.noise local identity key changed; requires network restart",
+			"old_peer", curNodeID,
+			"new_peer", st.localIdent.NodeID)
+		return contract.ErrReloadRequiresRestart
+	}
+
+	p.mu.Lock()
+	oldAuthList := p.authPeerList
+	oldShare := p.cfg.ShareRoster
+	p.cfg = st.cfg
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
+	p.localPriv = st.priv
+	p.localPub = st.pub
+	p.localIdent = st.localIdent
+	p.staticPeers = st.staticMap
+	p.trustedList = st.trustedList
+	p.authPeerList = st.authList
+	p.provisioned = true
+	if !st.cfg.AcceptRoster {
+		p.rosterByAnchor = make(map[model.NodeID]map[model.NodeID]peerRecord)
+		p.rosterPeers = make(map[model.NodeID]peerRecord)
+		p.rosterVer = make(map[model.NodeID]uint64)
+	} else {
+		// Prune any roster entries and version tracking learned from anchors that were removed or disabled.
+		for anchorID := range p.rosterByAnchor {
+			rec, ok := p.staticPeers[anchorID]
+			if !ok || rec.disabled || !rec.identity.Grants.IsAnchor {
+				delete(p.rosterByAnchor, anchorID)
+				delete(p.rosterVer, anchorID)
+			}
+		}
+		for anchorID := range p.rosterVer {
+			rec, ok := p.staticPeers[anchorID]
+			if !ok || rec.disabled || !rec.identity.Grants.IsAnchor {
+				delete(p.rosterVer, anchorID)
+			}
+		}
+		p.rebuildRosterPeersLocked()
+	}
+	rosterChanged := !enabledRosterEqual(oldAuthList, st.authList)
+	if rosterChanged {
+		p.localRosterV++
+	}
+	newRosterV := p.localRosterV
+	h := p.host
+	logger := p.logger
+	hasAuthPeers := len(st.authList) > 0
+	shouldBroadcast := st.cfg.ShareRoster && hasAuthPeers && (rosterChanged || !oldShare)
+	p.mu.Unlock()
+
+	p.runMu.Lock()
+	started := p.started
+	if started && h != nil {
+		if st.cfg.AcceptRoster && p.unregSig == nil {
+			p.unregSig = h.RegisterSignalHandler(RosterNamespace, p.handleRosterSignal)
+		} else if !st.cfg.AcceptRoster && p.unregSig != nil {
+			p.unregSig()
+			p.unregSig = nil
+		}
+
+		if st.cfg.ShareRoster && hasAuthPeers && p.unsubEv == nil {
+			p.startShareRosterLoopLocked(h)
+		} else if (!st.cfg.ShareRoster || !hasAuthPeers) && p.unsubEv != nil {
+			p.unsubEv()
+			p.unsubEv = nil
+		}
+	}
+	p.runMu.Unlock()
+
+	if started && shouldBroadcast && h != nil {
+		baseCtx := ctx.Context
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		bCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+		sent := 0
+		for _, si := range h.Sessions() {
+			if si.Peer.NodeID != "" && p.sendRosterToPeer(bCtx, h, si.Peer.NodeID) {
+				sent++
+			}
+		}
+		cancel()
+		if logger != nil {
+			logger.Info("auth.noise broadcasted updated roster",
+				"roster_version", newRosterV,
+				"recipients", sent)
+		}
+	}
+
+	if logger != nil {
+		logger.Info("auth.noise configuration reloaded",
+			"peer", st.localIdent.NodeID,
+			"trusted_hosts", len(st.trustedList),
+			"authorized_peers", len(st.authList),
+			"roster_version", newRosterV,
+			"roster_changed", rosterChanged)
+	}
+	return nil
+}
+
+func enabledRosterEqual(a, b []peerRecord) bool {
+	extract := func(list []peerRecord) []rosterEntry {
+		out := make([]rosterEntry, 0, len(list))
+		for _, r := range list {
+			if r.disabled {
+				continue
+			}
+			pubs := slices.Clone(r.identity.Grants.PublishServices)
+			slices.Sort(pubs)
+			out = append(out, rosterEntry{
+				Name:            r.identity.DisplayName,
+				PublicKey:       EncodeKey(r.pubKey),
+				PublishServices: pubs,
+				AllowRelay:      r.identity.Grants.AllowRelay,
+			})
+		}
+		slices.SortFunc(out, func(x, y rosterEntry) int {
+			if x.PublicKey < y.PublicKey {
+				return -1
+			}
+			if x.PublicKey > y.PublicKey {
+				return 1
+			}
+			return 0
+		})
+		return out
+	}
+	ea := extract(a)
+	eb := extract(b)
+	if len(ea) != len(eb) {
+		return false
+	}
+	for i := range ea {
+		if ea[i].Name != eb[i].Name ||
+			ea[i].PublicKey != eb[i].PublicKey ||
+			ea[i].AllowRelay != eb[i].AllowRelay ||
+			!slices.Equal(ea[i].PublishServices, eb[i].PublishServices) {
+			return false
+		}
+	}
+	return true
 }
 
 func loadPeersFile(path string) ([]PeerEntry, error) {
@@ -457,10 +663,18 @@ func (p *Plugin) Initiate(ctx context.Context, raw contract.FrameCarrier, meta *
 	priv := p.localPriv
 	pub := p.localPub
 	timeout := p.cfg.HandshakeTimeout.AsDuration()
+	logger := p.logger
 	p.mu.RUnlock()
 
 	target, err := p.resolveInitiatorTarget(req.ExpectedPeer)
 	if err != nil {
+		if logger != nil {
+			logger.Warn("noise initiator target resolution failed",
+				"peer", req.ExpectedPeer,
+				"link_id", meta.LinkID(),
+				"remote", meta.EffectiveRemote().String(),
+				"err", err)
+		}
 		return nil, err
 	}
 
@@ -510,25 +724,47 @@ func (p *Plugin) Initiate(ctx context.Context, raw contract.FrameCarrier, meta *
 	}
 
 	unreliable := meta.Capabilities().NativeReliability == model.ReliabilityUnreliablePacket
+	var res *contract.HandshakeResult
 	if unreliable {
-		return p.initiateUnreliable(ctx, raw, hs, hsID, target.identity, sendInit)
+		res, err = p.initiateUnreliable(ctx, raw, meta, hs, hsID, target.identity, sendInit, logger)
+	} else {
+		res, err = p.initiateReliable(ctx, raw, meta, hs, hsID, target.identity, logger)
 	}
-	return p.initiateReliable(ctx, raw, hs, hsID, target.identity)
+	if err != nil {
+		if logger != nil {
+			logger.Debug("noise initiator handshake failed",
+				"peer", target.identity.NodeID,
+				"link_id", meta.LinkID(),
+				"remote", meta.EffectiveRemote().String(),
+				"err", err)
+		}
+		return nil, err
+	}
+	if logger != nil {
+		logger.Debug("noise initiator handshake succeeded",
+			"peer", target.identity.NodeID,
+			"peer_name", target.identity.DisplayName,
+			"link_id", meta.LinkID(),
+			"remote", meta.EffectiveRemote().String())
+	}
+	return res, nil
 }
 
 func (p *Plugin) initiateReliable(
 	ctx context.Context,
 	raw contract.FrameCarrier,
+	meta *model.LinkMeta,
 	hs *noise.HandshakeState,
 	hsID uint32,
 	peerIdent model.PeerIdentity,
+	logger *slog.Logger,
 ) (*contract.HandshakeResult, error) {
 	for {
 		buf, err := raw.RecvFrame(ctx)
 		if err != nil {
 			return nil, mapTimeoutOrErr(ctx, err)
 		}
-		res, done, err := p.processInitResponse(buf, hs, hsID, raw, peerIdent, model.ReliabilityOrderedStream)
+		res, done, err := p.processInitResponse(buf, meta, hs, hsID, raw, peerIdent, model.ReliabilityOrderedStream, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -541,10 +777,12 @@ func (p *Plugin) initiateReliable(
 func (p *Plugin) initiateUnreliable(
 	ctx context.Context,
 	raw contract.FrameCarrier,
+	meta *model.LinkMeta,
 	hs *noise.HandshakeState,
 	hsID uint32,
 	peerIdent model.PeerIdentity,
 	sendInit func() error,
+	logger *slog.Logger,
 ) (*contract.HandshakeResult, error) {
 	type recvResult struct {
 		buf *model.Buffer
@@ -581,6 +819,13 @@ func (p *Plugin) initiateUnreliable(
 			return nil, mapTimeoutOrErr(ctx, ctx.Err())
 
 		case <-timer.C:
+			if logger != nil {
+				logger.Debug("retransmitting noise HS_INIT",
+					"peer", peerIdent.NodeID,
+					"link_id", meta.LinkID(),
+					"remote", meta.EffectiveRemote().String(),
+					"backoff_ms", backoff.Milliseconds())
+			}
 			if err := sendInit(); err != nil {
 				return nil, mapTimeoutOrErr(ctx, err)
 			}
@@ -594,7 +839,7 @@ func (p *Plugin) initiateUnreliable(
 			if r.err != nil {
 				return nil, mapTimeoutOrErr(ctx, r.err)
 			}
-			res, done, err := p.processInitResponse(r.buf, hs, hsID, raw, peerIdent, model.ReliabilityUnreliablePacket)
+			res, done, err := p.processInitResponse(r.buf, meta, hs, hsID, raw, peerIdent, model.ReliabilityUnreliablePacket, logger)
 			if err != nil {
 				return nil, err
 			}
@@ -607,11 +852,13 @@ func (p *Plugin) initiateUnreliable(
 
 func (p *Plugin) processInitResponse(
 	buf *model.Buffer,
+	meta *model.LinkMeta,
 	hs *noise.HandshakeState,
 	hsID uint32,
 	raw contract.FrameCarrier,
 	peerIdent model.PeerIdentity,
 	rel model.ReliabilityKind,
+	logger *slog.Logger,
 ) (*contract.HandshakeResult, bool, error) {
 	defer buf.Release()
 	data := buf.Bytes()
@@ -636,6 +883,13 @@ func (p *Plugin) processInitResponse(
 			return nil, false, contract.NewAuthError("protocol_error", "auth.noise: truncated HS_REJECT code")
 		}
 		code := string(data[6 : 6+codeLen])
+		if logger != nil {
+			logger.Warn("noise initiator handshake rejected by peer",
+				"peer", peerIdent.NodeID,
+				"link_id", meta.LinkID(),
+				"remote", meta.EffectiveRemote().String(),
+				"code", code)
+		}
 		if code == "unauthorized" {
 			return nil, false, contract.ErrUnauthorized
 		}
@@ -651,7 +905,7 @@ func (p *Plugin) processInitResponse(
 				rc.CommitOrigin(origin)
 			}
 		}
-		sec := newSecureCarrier(raw, sendCS, recvCS, rel, nil)
+		sec := newSecureCarrier(raw, sendCS, recvCS, rel, nil, logger, peerIdent.NodeID)
 		return &contract.HandshakeResult{
 			Peer:        cloneIdentity(peerIdent),
 			PeerPayload: peerPayload,
@@ -677,6 +931,7 @@ func (p *Plugin) Respond(ctx context.Context, raw contract.FrameCarrier, meta *m
 	priv := p.localPriv
 	pub := p.localPub
 	timeout := p.cfg.HandshakeTimeout.AsDuration()
+	logger := p.logger
 	p.mu.RUnlock()
 
 	if timeout > 0 {
@@ -706,12 +961,22 @@ func (p *Plugin) Respond(ctx context.Context, raw contract.FrameCarrier, meta *m
 
 		if cachedResp, drop := p.replay.check(hsID, ephemPub); drop {
 			buf.Release()
+			if logger != nil {
+				logger.Debug("dropped replayed HS_INIT ephemeral key",
+					"link_id", meta.LinkID(),
+					"remote", meta.EffectiveRemote().String())
+			}
 			if rel == model.ReliabilityOrderedStream {
 				return nil, contract.NewAuthError("protocol_error", "auth.noise: replayed HS_INIT ephemeral key")
 			}
 			continue
 		} else if len(cachedResp) > 0 {
 			// Resend cached HS_RESP without re-running handshake (04 §2.2).
+			if logger != nil {
+				logger.Debug("resending cached HS_RESP for retransmitted HS_INIT",
+					"link_id", meta.LinkID(),
+					"remote", meta.EffectiveRemote().String())
+			}
 			respBuf := model.AcquireBuffer(len(cachedResp))
 			copy(respBuf.Bytes(), cachedResp)
 			_ = raw.SendFrame(ctx, respBuf)
@@ -752,6 +1017,14 @@ func (p *Plugin) Respond(ctx context.Context, raw contract.FrameCarrier, meta *m
 
 		rec, authorized := p.checkResponderPeer(peerNodeID)
 		if !authorized || rec.pubKey != peerStatic {
+			if logger != nil {
+				logger.Warn("rejected unauthorized peer handshake",
+					"peer", peerNodeID,
+					"public_key", EncodeKey(peerStatic),
+					"link_id", meta.LinkID(),
+					"remote", meta.EffectiveRemote().String(),
+					"code", "unauthorized")
+			}
 			p.sendReject(ctx, raw, hsID, "unauthorized")
 			buf.Release()
 			return nil, contract.ErrUnauthorized
@@ -807,7 +1080,14 @@ func (p *Plugin) Respond(ctx context.Context, raw contract.FrameCarrier, meta *m
 			}
 		}
 
-		sec := newSecureCarrier(raw, sendCS, recvCS, rel, onHSInit)
+		sec := newSecureCarrier(raw, sendCS, recvCS, rel, onHSInit, logger, rec.identity.NodeID)
+		if logger != nil {
+			logger.Debug("noise responder handshake succeeded",
+				"peer", rec.identity.NodeID,
+				"peer_name", rec.identity.DisplayName,
+				"link_id", meta.LinkID(),
+				"remote", meta.EffectiveRemote().String())
+		}
 		return &contract.HandshakeResult{
 			Peer:        cloneIdentity(rec.identity),
 			PeerPayload: initPayload,
@@ -859,7 +1139,11 @@ func (p *Plugin) Start(ctx context.Context) error {
 		return nil
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	p.runCtx = runCtx
 	p.cancelFunc = cancel
 
 	if cfg.AcceptRoster {
@@ -867,31 +1151,37 @@ func (p *Plugin) Start(ctx context.Context) error {
 	}
 
 	if cfg.ShareRoster && hasAuthPeers {
-		evCh, unsub := h.SubscribeEvents(contract.EventSessionUp)
-		p.unsubEv = unsub
-		p.wg.Add(1)
-		go func() {
-			defer p.wg.Done()
-			for {
-				select {
-				case <-runCtx.Done():
-					return
-				case <-ctx.Done():
-					return
-				case ev, ok := <-evCh:
-					if !ok {
-						return
-					}
-					if ev.Peer != "" {
-						p.sendRosterToPeer(runCtx, h, ev.Peer)
-					}
-				}
-			}
-		}()
+		p.startShareRosterLoopLocked(h)
 	}
 
 	p.started = true
 	return nil
+}
+
+func (p *Plugin) startShareRosterLoopLocked(h contract.NetworkHost) {
+	if p.unsubEv != nil || h == nil || p.runCtx == nil {
+		return
+	}
+	evCh, unsub := h.SubscribeEvents(contract.EventSessionUp)
+	p.unsubEv = unsub
+	runCtx := p.runCtx
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case ev, ok := <-evCh:
+				if !ok {
+					return
+				}
+				if ev.Peer != "" {
+					p.sendRosterToPeer(runCtx, h, ev.Peer)
+				}
+			}
+		}
+	}()
 }
 
 // Stop gracefully stops roster background tasks and unregisters handlers.
@@ -905,6 +1195,7 @@ func (p *Plugin) Stop(_ context.Context) error {
 	cancel := p.cancelFunc
 	unreg := p.unregSig
 	unsub := p.unsubEv
+	p.runCtx = nil
 	p.cancelFunc = nil
 	p.unregSig = nil
 	p.unsubEv = nil
@@ -923,12 +1214,12 @@ func (p *Plugin) Stop(_ context.Context) error {
 	return nil
 }
 
-func (p *Plugin) sendRosterToPeer(ctx context.Context, h contract.NetworkHost, target model.NodeID) {
+func (p *Plugin) sendRosterToPeer(ctx context.Context, h contract.NetworkHost, target model.NodeID) bool {
 	p.mu.RLock()
 	rec, ok := p.staticPeers[target]
-	if !ok || rec.disabled || rec.identity.Grants.IsAnchor {
+	if !ok || rec.disabled || rec.identity.Grants.IsAnchor || !p.cfg.ShareRoster {
 		p.mu.RUnlock()
-		return
+		return false
 	}
 	msg := rosterMessage{
 		Version: p.localRosterV,
@@ -945,32 +1236,57 @@ func (p *Plugin) sendRosterToPeer(ctx context.Context, h contract.NetworkHost, t
 			AllowRelay:      ap.identity.Grants.AllowRelay,
 		})
 	}
+	logger := p.logger
 	p.mu.RUnlock()
 
 	payload, err := json.Marshal(msg)
 	if err != nil {
-		return
+		return false
 	}
-	_ = h.SendSignal(ctx, target, RosterNamespace, payload)
+	if err := h.SendSignal(ctx, target, RosterNamespace, payload); err != nil {
+		if logger != nil {
+			logger.Debug("failed to send roster to peer", "peer", target, "roster_version", msg.Version, "err", err)
+		}
+		return false
+	}
+	if logger != nil {
+		logger.Debug("sent roster to peer", "peer", target, "roster_version", msg.Version, "entries", len(msg.Peers))
+	}
+	return true
 }
 
 func (p *Plugin) handleRosterSignal(_ context.Context, msg contract.SignalMessage) {
 	var rm rosterMessage
 	if err := json.Unmarshal(msg.Payload, &rm); err != nil {
+		p.mu.RLock()
+		logger := p.logger
+		p.mu.RUnlock()
+		if logger != nil {
+			logger.Warn("rejected malformed roster signal", "peer", msg.From, "err", err)
+		}
 		return
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
+	logger := p.logger
 	if !p.cfg.AcceptRoster {
+		p.mu.Unlock()
 		return
 	}
 	sender, ok := p.staticPeers[msg.From]
 	if !ok || sender.disabled || !sender.identity.Grants.IsAnchor {
+		p.mu.Unlock()
+		if logger != nil {
+			logger.Warn("rejected roster signal from non-anchor or disabled peer", "peer", msg.From)
+		}
 		return
 	}
-	if rm.Version <= p.rosterVer[msg.From] {
+	curVer := p.rosterVer[msg.From]
+	if rm.Version <= curVer {
+		p.mu.Unlock()
+		if logger != nil {
+			logger.Debug("ignored stale roster update", "peer", msg.From, "version", rm.Version, "current_version", curVer)
+		}
 		return
 	}
 	p.rosterVer[msg.From] = rm.Version
@@ -1001,7 +1317,38 @@ func (p *Plugin) handleRosterSignal(_ context.Context, msg contract.SignalMessag
 			pubKey: pub,
 		}
 	}
-	p.rosterPeers = nextRoster
+	if p.rosterByAnchor == nil {
+		p.rosterByAnchor = make(map[model.NodeID]map[model.NodeID]peerRecord)
+	}
+	p.rosterByAnchor[msg.From] = nextRoster
+	p.rebuildRosterPeersLocked()
+	p.mu.Unlock()
+
+	if logger != nil {
+		logger.Info("adopted roster from anchor",
+			"peer", msg.From,
+			"roster_version", rm.Version,
+			"entries", len(nextRoster))
+	}
+}
+
+func (p *Plugin) rebuildRosterPeersLocked() {
+	merged := make(map[model.NodeID]peerRecord)
+	for _, anchor := range p.trustedList {
+		if anchor.disabled {
+			continue
+		}
+		for nid, rec := range p.rosterByAnchor[anchor.identity.NodeID] {
+			if nid == p.localIdent.NodeID {
+				continue
+			}
+			if _, isStatic := p.staticPeers[nid]; isStatic {
+				continue
+			}
+			merged[nid] = rec
+		}
+	}
+	p.rosterPeers = merged
 }
 
 // replayGuard maintains the 10s (HandshakeID, ephemPub) HS_RESP cache and

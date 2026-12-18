@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"ConnectWithMe/core/contract"
 	"ConnectWithMe/core/registry"
@@ -79,6 +80,7 @@ type LoadResult struct {
 	Networks     []DecodedNetwork
 	Warnings     []Diagnostic
 	ProfilePath  string
+	LoadedFiles  []string
 	SchemaBundle *schema.SchemaBundle
 
 	resolvedRoot *trackedNode
@@ -103,6 +105,47 @@ func (r *LoadResult) ResolvePath(p schema.FilePath) string {
 		return filepath.Clean(s)
 	}
 	return filepath.Clean(filepath.Join(filepath.Dir(r.ProfilePath), s))
+}
+
+// WatchFiles returns the sorted, deduplicated list of local filesystem paths whose
+// modification should trigger a config reload (LoadedFiles ∪ CollectFilePaths, excluding log_file.path).
+func (r *LoadResult) WatchFiles() []string {
+	if r == nil {
+		return nil
+	}
+	logPath := ""
+	if r.Root.Runtime.LogFile.Path != "" {
+		logPath = filepath.Clean(r.ResolvePath(r.Root.Runtime.LogFile.Path))
+	}
+
+	seen := make(map[string]bool)
+	addPath := func(p string) {
+		if p == "" || strings.HasPrefix(p, "builtin:") {
+			return
+		}
+		clean := filepath.Clean(p)
+		if logPath != "" && clean == logPath {
+			return
+		}
+		seen[clean] = true
+	}
+
+	if r.ProfilePath != "" {
+		addPath(r.ProfilePath)
+	}
+	for _, f := range r.LoadedFiles {
+		addPath(f)
+	}
+	for _, ref := range r.CollectFilePaths() {
+		addPath(ref.ResolvedAbs)
+	}
+
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // PrintResolved returns formatted JSON of the resolved configuration (post-extends,
@@ -1072,6 +1115,34 @@ func validateStage7(
 			)
 		}
 		seenNetIDs[n.ID] = true
+	}
+
+	// Validate runtime.reload duration minimums (07 §0, §5.2).
+	const (
+		minReloadWatchInterval = 200 * time.Millisecond
+		minReloadDebounce      = 50 * time.Millisecond
+	)
+	if wi := root.Runtime.Reload.WatchInterval.AsDuration(); wi < minReloadWatchInterval {
+		wiTokens := []string{"runtime", "reload", "watch_interval"}
+		return nil, newSingleError(
+			ErrSchemaViolation,
+			StageSemantic,
+			lookupOrigin(rootNode, wiTokens, false),
+			formatJSONPointer(wiTokens),
+			fmt.Sprintf("runtime.reload.watch_interval (%s) must be >= %s", wi, minReloadWatchInterval),
+			nil,
+		)
+	}
+	if db := root.Runtime.Reload.Debounce.AsDuration(); db < minReloadDebounce {
+		dbTokens := []string{"runtime", "reload", "debounce"}
+		return nil, newSingleError(
+			ErrSchemaViolation,
+			StageSemantic,
+			lookupOrigin(rootNode, dbTokens, false),
+			formatJSONPointer(dbTokens),
+			fmt.Sprintf("runtime.reload.debounce (%s) must be >= %s", db, minReloadDebounce),
+			nil,
+		)
 	}
 
 	// Collect relative FilePath warnings on root.Runtime.

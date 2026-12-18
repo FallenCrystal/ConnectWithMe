@@ -3,9 +3,22 @@ package adminipc
 import (
 	"time"
 
+	"ConnectWithMe/core/config"
 	"ConnectWithMe/core/contract"
 	"ConnectWithMe/core/model"
 )
+
+// ReloadResponse is the JSON payload returned by POST /v1/reload on HTTP 200.
+type ReloadResponse struct {
+	ReloadedAt time.Time                    `json:"reloaded_at"`
+	Summary    contract.ConfigReloadedEvent `json:"summary"`
+}
+
+// ReloadErrorResponse is returned on HTTP 422 / 409 / 500 / 501.
+type ReloadErrorResponse struct {
+	Error       string              `json:"error"`
+	Diagnostics []config.Diagnostic `json:"diagnostics,omitempty"`
+}
 
 // StatusSnapshot is the read-only JSON DTO matching runtime.EngineSnapshot.
 type StatusSnapshot struct {

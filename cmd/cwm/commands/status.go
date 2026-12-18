@@ -34,6 +34,86 @@ func summarizeInstances(instances []adminipc.InstanceRecord) []instanceSummary {
 	return out
 }
 
+func discoverAndSelectInstance(
+	pidFlag int,
+	allowEmpty bool,
+	opts *rootOptions,
+	stdout, stderr io.Writer,
+) (*adminipc.InstanceRecord, bool, error) {
+	instances, err := adminipc.DiscoverInstances()
+	if err != nil {
+		if opts.format == formatJSON {
+			_ = writeIndentedJSON(stdout, map[string]string{"error": err.Error()})
+			return nil, false, &exitError{code: 1, printed: true}
+		}
+		return nil, false, &exitError{code: 1, err: err}
+	}
+	if instances == nil {
+		instances = []adminipc.InstanceRecord{}
+	}
+
+	if pidFlag > 0 {
+		for i := range instances {
+			if instances[i].PID == pidFlag {
+				return &instances[i], false, nil
+			}
+		}
+		msg := fmt.Sprintf("instance with pid %d not found", pidFlag)
+		if opts.format == formatJSON {
+			_ = writeIndentedJSON(stdout, map[string]any{
+				"error":     msg,
+				"instances": summarizeInstances(instances),
+			})
+			return nil, false, &exitError{code: 2, printed: true}
+		}
+		return nil, false, &exitError{code: 2, err: fmt.Errorf("%s", msg)}
+	}
+
+	switch len(instances) {
+	case 0:
+		if allowEmpty {
+			if opts.format == formatJSON {
+				if err := writeIndentedJSON(stdout, map[string]any{
+					"instances": []instanceSummary{},
+				}); err != nil {
+					return nil, false, &exitError{code: 1, err: err}
+				}
+				return nil, true, nil
+			}
+			fmt.Fprintln(stdout, "No running cwm instances found.")
+			return nil, true, nil
+		}
+		msg := "no running cwm instances found"
+		if opts.format == formatJSON {
+			_ = writeIndentedJSON(stdout, map[string]any{
+				"error":     msg,
+				"instances": []instanceSummary{},
+			})
+			return nil, false, &exitError{code: 1, printed: true}
+		}
+		return nil, false, &exitError{code: 1, err: fmt.Errorf("%s", msg)}
+
+	case 1:
+		return &instances[0], false, nil
+
+	default:
+		msg := "multiple running instances found; specify --pid"
+		if opts.format == formatJSON {
+			_ = writeIndentedJSON(stdout, map[string]any{
+				"error":     msg,
+				"instances": summarizeInstances(instances),
+			})
+			return nil, false, &exitError{code: 2, printed: true}
+		}
+		fmt.Fprintln(stderr, msg+":")
+		for _, inst := range instances {
+			fmt.Fprintf(stderr, "  PID %-7d addr=%s started=%s profile=%s\n",
+				inst.PID, inst.Addr, inst.StartedAt.Format(time.RFC3339), inst.Profile)
+		}
+		return nil, false, &exitError{code: 2, printed: true}
+	}
+}
+
 func newStatusCmd(opts *rootOptions) *cobra.Command {
 	var pidFlag int
 
@@ -42,69 +122,9 @@ func newStatusCmd(opts *rootOptions) *cobra.Command {
 		Short: "查询本机正在运行的 cwm 实例状态",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			instances, err := adminipc.DiscoverInstances()
-			if err != nil {
-				if opts.format == formatJSON {
-					_ = writeIndentedJSON(cmd.OutOrStdout(), map[string]string{"error": err.Error()})
-					return &exitError{code: 1, printed: true}
-				}
-				return &exitError{code: 1, err: err}
-			}
-			if instances == nil {
-				instances = []adminipc.InstanceRecord{}
-			}
-
-			var target *adminipc.InstanceRecord
-			if pidFlag > 0 {
-				for i := range instances {
-					if instances[i].PID == pidFlag {
-						target = &instances[i]
-						break
-					}
-				}
-				if target == nil {
-					msg := fmt.Sprintf("instance with pid %d not found", pidFlag)
-					if opts.format == formatJSON {
-						_ = writeIndentedJSON(cmd.OutOrStdout(), map[string]any{
-							"error":     msg,
-							"instances": summarizeInstances(instances),
-						})
-						return &exitError{code: 2, printed: true}
-					}
-					return &exitError{code: 2, err: fmt.Errorf("%s", msg)}
-				}
-			} else {
-				switch len(instances) {
-				case 0:
-					if opts.format == formatJSON {
-						if err := writeIndentedJSON(cmd.OutOrStdout(), map[string]any{
-							"instances": []instanceSummary{},
-						}); err != nil {
-							return &exitError{code: 1, err: err}
-						}
-						return nil
-					}
-					fmt.Fprintln(cmd.OutOrStdout(), "No running cwm instances found.")
-					return nil
-				case 1:
-					target = &instances[0]
-				default:
-					msg := "multiple running instances found; specify --pid"
-					if opts.format == formatJSON {
-						_ = writeIndentedJSON(cmd.OutOrStdout(), map[string]any{
-							"error":     msg,
-							"instances": summarizeInstances(instances),
-						})
-						return &exitError{code: 2, printed: true}
-					}
-					errOut := cmd.ErrOrStderr()
-					fmt.Fprintln(errOut, msg+":")
-					for _, inst := range instances {
-						fmt.Fprintf(errOut, "  PID %-7d addr=%s started=%s profile=%s\n",
-							inst.PID, inst.Addr, inst.StartedAt.Format(time.RFC3339), inst.Profile)
-					}
-					return &exitError{code: 2, printed: true}
-				}
+			target, handledEmpty, err := discoverAndSelectInstance(pidFlag, true, opts, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			if err != nil || handledEmpty {
+				return err
 			}
 
 			snap, raw, err := adminipc.FetchStatus(cmd.Context(), *target)
@@ -207,35 +227,11 @@ func renderStatusText(w io.Writer, inst adminipc.InstanceRecord, snap *adminipc.
 }
 
 func formatSessionState(st contract.SessionState) string {
-	switch st {
-	case contract.SessionEstablishing:
-		return "establishing"
-	case contract.SessionActive:
-		return "active"
-	case contract.SessionOrphaned:
-		return "orphaned"
-	case contract.SessionClosed:
-		return "closed"
-	default:
-		return fmt.Sprintf("unknown(%d)", st)
-	}
+	return st.String()
 }
 
 func formatLinkState(st contract.LinkState) string {
-	switch st {
-	case contract.LinkWarmingUp:
-		return "warming_up"
-	case contract.LinkActive:
-		return "active"
-	case contract.LinkSuspect:
-		return "suspect"
-	case contract.LinkDraining:
-		return "draining"
-	case contract.LinkDead:
-		return "dead"
-	default:
-		return fmt.Sprintf("unknown(%d)", st)
-	}
+	return st.String()
 }
 
 func formatLinkID(id model.LinkID) string {

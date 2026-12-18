@@ -23,7 +23,7 @@ func newVersionCmd(opts *rootOptions) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := versionOutput{
-				Version:     Version,
+				Version:     opts.effectiveVersion(),
 				GoVersion:   goruntime.Version(),
 				OS:          goruntime.GOOS,
 				Arch:        goruntime.GOARCH,

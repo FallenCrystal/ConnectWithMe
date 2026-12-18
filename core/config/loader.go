@@ -107,10 +107,23 @@ func Load(opts LoadOptions) (*LoadResult, error) {
 
 	// Stages 1 & 2: JSONC parse + recursive extends load and merge-by-ID.
 	visiting := make(map[string]bool)
-	merged, err := loadAndMergeFile(absProfile, false, visiting, nil, opts)
+	loadedSet := make(map[string]bool)
+	merged, err := loadAndMergeFile(absProfile, false, visiting, nil, loadedSet, opts)
 	if err != nil {
 		return nil, err
 	}
+	if opts.ParamFile != "" {
+		if absParam, absErr := filepath.Abs(opts.ParamFile); absErr == nil {
+			loadedSet[filepath.Clean(absParam)] = true
+		} else {
+			loadedSet[filepath.Clean(opts.ParamFile)] = true
+		}
+	}
+	loadedFiles := make([]string, 0, len(loadedSet))
+	for f := range loadedSet {
+		loadedFiles = append(loadedFiles, f)
+	}
+	slices.Sort(loadedFiles)
 
 	// Stage 3: Parameter binding and strongly typed interpolation.
 	secretPtrs := make(map[string]bool)
@@ -150,6 +163,7 @@ func Load(opts LoadOptions) (*LoadResult, error) {
 		Networks:     decodedNets,
 		Warnings:     warnings,
 		ProfilePath:  absProfile,
+		LoadedFiles:  loadedFiles,
 		SchemaBundle: bundle,
 		resolvedRoot: merged,
 		secretPtrs:   secretPtrs,
@@ -219,7 +233,7 @@ func InspectTemplateMeta(path string, builtinFS fs.FS) (kind string, meta *Profi
 
 	visiting := map[string]bool{canonical: true}
 	stack := []string{canonical}
-	merged, err := resolveExtendsNode(node, canonical, visiting, stack, opts)
+	merged, err := resolveExtendsNode(node, canonical, visiting, stack, nil, opts)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -246,6 +260,7 @@ func loadAndMergeFile(
 	isTemplate bool,
 	visiting map[string]bool,
 	stack []string,
+	loadedSet map[string]bool,
 	opts LoadOptions,
 ) (*trackedNode, error) {
 	canonical := source
@@ -272,6 +287,9 @@ func loadAndMergeFile(
 				sentinel = ErrExtendsKind
 			}
 			return nil, newSingleError(sentinel, stage, Origin{File: canonical, Line: 1, Column: 1, FromExtends: isTemplate}, "", fmt.Sprintf("read %s: %v", canonical, err), err)
+		}
+		if loadedSet != nil {
+			loadedSet[filepath.Clean(canonical)] = true
 		}
 	}
 
@@ -326,7 +344,7 @@ func loadAndMergeFile(
 	}
 
 	// Recursively load and merge extends if present.
-	return resolveExtendsNode(node, canonical, visiting, nextStack, opts)
+	return resolveExtendsNode(node, canonical, visiting, nextStack, loadedSet, opts)
 }
 
 func resolveExtendsNode(
@@ -334,6 +352,7 @@ func resolveExtendsNode(
 	canonical string,
 	visiting map[string]bool,
 	stack []string,
+	loadedSet map[string]bool,
 	opts LoadOptions,
 ) (*trackedNode, error) {
 	extNode, _, hasExtends := node.getMember("extends")
@@ -375,7 +394,7 @@ func resolveExtendsNode(
 			}
 			target = filepath.Join(baseDir, target)
 		}
-		tmplNode, err := loadAndMergeFile(target, true, visiting, stack, opts)
+		tmplNode, err := loadAndMergeFile(target, true, visiting, stack, loadedSet, opts)
 		if err != nil {
 			// Preserve cycle origin on the referencing extends entry if cycle detected at root.
 			var ce *ConfigError

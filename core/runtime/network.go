@@ -26,24 +26,33 @@ const (
 
 type mountedOutbound struct {
 	id     string
+	dp     config.DecodedPlugin
 	plugin contract.OutboundPlugin
 }
 
 type mountedInbound struct {
-	id         string
-	tags       []string
-	listener   contract.TransportListener
-	decorators []contract.LinkDecoratorPlugin
+	id           string
+	mount        config.InboundMount
+	transportDP  config.DecodedPlugin
+	decoratorDPs []config.DecodedPlugin
+	tags         []string
+	listener     contract.TransportListener
+	decorators   []contract.LinkDecoratorPlugin
 }
 
 type mountedService struct {
-	id      string
-	service contract.ServicePlugin
-	codecs  []contract.ProtocolCodecPlugin
+	id        string
+	pluginID  string
+	mount     config.ServiceMount
+	serviceDP config.DecodedPlugin
+	codecDPs  []config.DecodedPlugin
+	service   contract.ServicePlugin
+	codecs    []contract.ProtocolCodecPlugin
 }
 
 type mountedDiscovery struct {
 	id     string
+	dp     config.DecodedPlugin
 	plugin contract.DiscoveryPlugin
 }
 
@@ -78,13 +87,18 @@ type NetworkRuntime struct {
 	Engine   *EngineRuntime
 	Events   *events.EventBus
 	Logger   *slog.Logger
+	netLog   *slog.Logger
 	Host     contract.NetworkHost
 	host     *networkHost
 	Auth     contract.AuthenticatorPlugin
+	authID   string
 	MuxSpec  contract.PluginSpec
 	MuxCfg   any
 	PathSpec contract.PluginSpec
 	PathCfg  any
+
+	decodedNet config.DecodedNetwork
+	hasDecoded bool
 
 	Candidates *CandidateStore
 	Catalog    *ServiceCatalog
@@ -111,7 +125,7 @@ type NetworkRuntime struct {
 	packetSocketMounts []config.PacketSocketMount
 	Sockets            map[string]*SharedPacketSocket
 	Connectors         map[string]contract.CandidateConnector
-	Inbounds           []mountedInbound
+	Inbounds           []*mountedInbound
 	Discovery          []mountedDiscovery
 	Services           []mountedService
 	LocalEndpoints     map[localEndpointKey]model.EndpointDesc
@@ -185,6 +199,7 @@ func NewNetworkRuntime(cfg NetworkRuntimeConfig) *NetworkRuntime {
 		Engine:              cfg.Engine,
 		Events:              bus,
 		Logger:              logger,
+		netLog:              logger.With(slog.String("component", "network")),
 		Auth:                cfg.Auth,
 		MuxSpec:             cfg.MuxSpec,
 		MuxCfg:              cfg.MuxCfg,
@@ -212,8 +227,15 @@ func NewNetworkRuntime(cfg NetworkRuntimeConfig) *NetworkRuntime {
 	}
 	rt.host = &networkHost{rt: rt}
 	rt.Host = rt.host
-	rt.Control = control.NewController(&runtimeControlHost{rt: rt}, logger)
+	rt.Control = control.NewController(&runtimeControlHost{rt: rt}, logger.With(slog.String("component", "control")))
 	return rt
+}
+
+func (rt *NetworkRuntime) netLogger() *slog.Logger {
+	if rt.netLog != nil {
+		return rt.netLog
+	}
+	return rt.Logger
 }
 
 func (rt *NetworkRuntime) localAttachment(key string, create func() any) any {
@@ -240,7 +262,7 @@ func (rt *NetworkRuntime) AddOutbound(id string, ob contract.OutboundPlugin) {
 	}
 	rt.mu.Unlock()
 	if hb, ok := ob.(contract.HostBinder); ok {
-		hb.BindNetworkHost(&boundNetworkHost{networkHost: rt.host, pluginID: id})
+		hb.BindNetworkHost(rt.newBoundHost(ob.Type(), id))
 	}
 }
 
@@ -248,11 +270,47 @@ func (rt *NetworkRuntime) announceLocalEndpoint(pluginID, name string, ep model.
 	rt.mu.Lock()
 	rt.LocalEndpoints[localEndpointKey{pluginID: pluginID, name: name}] = ep
 	rt.mu.Unlock()
+	if l := rt.netLogger(); l != nil {
+		l.Debug("local endpoint announced", "plugin_id", pluginID, "name", name, "local", ep.String())
+	}
+}
+
+func (rt *NetworkRuntime) revokeLocalEndpoint(pluginID, name string) {
+	rt.mu.Lock()
+	_, existed := rt.LocalEndpoints[localEndpointKey{pluginID: pluginID, name: name}]
+	delete(rt.LocalEndpoints, localEndpointKey{pluginID: pluginID, name: name})
+	rt.mu.Unlock()
+	if existed {
+		if l := rt.netLogger(); l != nil {
+			l.Debug("local endpoint revoked", "plugin_id", pluginID, "name", name)
+		}
+	}
+}
+
+func (rt *NetworkRuntime) revokePluginLocalEndpoints(pluginID string) {
+	rt.mu.Lock()
+	removed := 0
+	for k := range rt.LocalEndpoints {
+		if k.pluginID == pluginID {
+			delete(rt.LocalEndpoints, k)
+			removed++
+		}
+	}
+	rt.mu.Unlock()
+	if removed > 0 {
+		if l := rt.netLogger(); l != nil {
+			l.Debug("revoked plugin local endpoints", "plugin_id", pluginID, "count", removed)
+		}
+	}
 }
 
 // AddPacketSocket wraps raw in a SharedPacketSocket and registers it under id.
 func (rt *NetworkRuntime) AddPacketSocket(id string, raw contract.PacketSocket) (*SharedPacketSocket, error) {
-	s, err := NewSharedPacketSocket(id, raw)
+	var sockLogger *slog.Logger
+	if rt.Logger != nil {
+		sockLogger = rt.Logger.With(slog.String("component", "packetsock"), slog.String("socket_id", id))
+	}
+	s, err := newSharedPacketSocketWithLogger(id, raw, sockLogger)
 	if err != nil {
 		return nil, err
 	}
@@ -284,14 +342,34 @@ func (rt *NetworkRuntime) emitEvent(typ contract.EventType, peer model.NodeID, l
 }
 
 func (rt *NetworkRuntime) muxProtocol() string {
-	if rt.MuxSpec.NewPlugin == nil {
+	rt.mu.RLock()
+	muxSpec := rt.MuxSpec
+	rt.mu.RUnlock()
+	if muxSpec.NewPlugin == nil {
 		return ""
 	}
-	inst := rt.MuxSpec.NewPlugin()
+	inst := muxSpec.NewPlugin()
 	if m, ok := inst.(contract.SessionMuxPlugin); ok {
 		return m.Protocol()
 	}
 	return ""
+}
+
+func (rt *NetworkRuntime) confirmTimeout() time.Duration {
+	rt.mu.RLock()
+	d := rt.ConfirmTimeout
+	rt.mu.RUnlock()
+	if d <= 0 {
+		return defaultLinkConfirmTimeout
+	}
+	return d
+}
+
+func (rt *NetworkRuntime) sessionIdleGrace() time.Duration {
+	rt.mu.RLock()
+	d := rt.SessionIdleGrace
+	rt.mu.RUnlock()
+	return d
 }
 
 // GetSession returns the active/non-closed session for peer, or nil.
@@ -359,6 +437,13 @@ func (rt *NetworkRuntime) AcceptInbound(
 		}
 		next, err := dec.Decorate(ctx, cur)
 		if err != nil {
+			if l := rt.netLogger(); l != nil {
+				l.Debug("inbound link rejected by decorator",
+					"link_id", linkID,
+					"plugin_type", dec.Type(),
+					"remote", cur.Meta().EffectiveRemote().String(),
+					"err", err)
+			}
 			_ = cur.Close()
 			return nil, nil, err
 		}
@@ -457,6 +542,13 @@ func (rt *NetworkRuntime) AcceptInbound(
 	res, err := rt.Auth.Respond(ctx, preface, cur.Meta(), policy)
 	if err != nil {
 		code := authCodeOrDefault(err, "protocol_error")
+		if l := rt.netLogger(); l != nil {
+			l.Warn("inbound link authentication failed",
+				"link_id", linkID,
+				"code", code,
+				"remote", cur.Meta().EffectiveRemote().String(),
+				"err", err)
+		}
 		rt.emitEvent(contract.EventAuthRejected, "", linkID, contract.AuthRejectedEvent{
 			Direction: model.DirectionInbound,
 			Code:      code,
@@ -467,6 +559,13 @@ func (rt *NetworkRuntime) AcceptInbound(
 	}
 
 	if sessionErr != nil {
+		if l := rt.netLogger(); l != nil {
+			l.Debug("inbound session handshake rejected",
+				"link_id", linkID,
+				"peer", res.Peer.NodeID,
+				"remote", cur.Meta().EffectiveRemote().String(),
+				"err", sessionErr)
+		}
 		preface.SetHandshakeDone()
 		_ = res.Secured.Close()
 		return nil, nil, sessionErr
@@ -477,10 +576,17 @@ func (rt *NetworkRuntime) AcceptInbound(
 	preface.SetConfirming()
 
 	// Responder Link Confirmation (03 §4.4): wait for first authenticated frame within ConfirmTimeout.
-	confirmCtx, cancelConfirm := context.WithTimeout(ctx, rt.ConfirmTimeout)
+	confirmCtx, cancelConfirm := context.WithTimeout(ctx, rt.confirmTimeout())
 	firstFrame, err := res.Secured.RecvFrame(confirmCtx)
 	cancelConfirm()
 	if err != nil {
+		if l := rt.netLogger(); l != nil {
+			l.Warn("inbound link confirmation timed out",
+				"link_id", linkID,
+				"peer", res.Peer.NodeID,
+				"remote", cur.Meta().EffectiveRemote().String(),
+				"err", err)
+		}
 		rt.emitEvent(contract.EventAuthRejected, res.Peer.NodeID, linkID, contract.AuthRejectedEvent{
 			Direction: model.DirectionInbound,
 			Code:      "handshake_timeout",
@@ -560,6 +666,14 @@ func (rt *NetworkRuntime) establishOutboundWithBind(
 		}
 		next, err := dec.Decorate(ctx, cur)
 		if err != nil {
+			if l := rt.netLogger(); l != nil {
+				l.Debug("outbound link rejected by decorator",
+					"link_id", linkID,
+					"peer", target,
+					"candidate_id", candidateID,
+					"plugin_type", dec.Type(),
+					"err", err)
+			}
 			_ = cur.Close()
 			return nil, nil, err
 		}
@@ -618,6 +732,15 @@ func (rt *NetworkRuntime) establishOutboundWithBind(
 	})
 	if err != nil {
 		code := authCodeOrDefault(err, "protocol_error")
+		if l := rt.netLogger(); l != nil {
+			l.Warn("outbound link authentication failed",
+				"link_id", linkID,
+				"peer", target,
+				"candidate_id", candidateID,
+				"code", code,
+				"remote", cur.Meta().EffectiveRemote().String(),
+				"err", err)
+		}
 		rt.emitEvent(contract.EventAuthRejected, target, linkID, contract.AuthRejectedEvent{
 			Direction: model.DirectionOutbound,
 			Code:      code,
@@ -634,6 +757,13 @@ func (rt *NetworkRuntime) establishOutboundWithBind(
 		return nil, nil, contract.WrapAuthError("protocol_error", fmt.Errorf("runtime: invalid handshake response JSON: %w", err))
 	}
 	if resp.Status != HandshakeStatusOK {
+		if l := rt.netLogger(); l != nil {
+			l.Debug("outbound session handshake rejected by peer",
+				"link_id", linkID,
+				"peer", res.Peer.NodeID,
+				"candidate_id", candidateID,
+				"code", resp.Code)
+		}
 		_ = res.Secured.Close()
 		var sid model.SessionID
 		if resp.SessionID != "" {
@@ -874,6 +1004,16 @@ func (rt *NetworkRuntime) closeAndRemoveSession(s *PeerSession, reason error) bo
 
 	closed := s.closeTransition(reason)
 	if closed {
+		reasonStr := ""
+		if reason != nil {
+			reasonStr = reason.Error()
+		}
+		if l := rt.netLogger(); l != nil {
+			l.Info("session closed",
+				"peer", s.Peer.NodeID,
+				"session_id", s.SessionID.String(),
+				"reason", reasonStr)
+		}
 		rt.Candidates.RemoveRemoteBySourceSession(s.Peer.NodeID, s.SessionID)
 		rt.Catalog.RemoveBySourceSession(s.Peer.NodeID, s.SessionID)
 		rt.emitEvent(contract.EventSessionDown, s.Peer.NodeID, 0, s.SessionID)
@@ -886,6 +1026,9 @@ func (rt *NetworkRuntime) closeAndRemoveSession(s *PeerSession, reason error) bo
 
 // CloseSessionGoingAway immediately closes a peer session on receipt of going_away without Orphaned grace.
 func (rt *NetworkRuntime) CloseSessionGoingAway(peer model.NodeID, sid model.SessionID, reason string) {
+	if l := rt.netLogger(); l != nil {
+		l.Info("received going_away from peer", "peer", peer, "session_id", sid.String(), "reason", reason)
+	}
 	if rt.Conn != nil {
 		rt.Conn.NotifyGoingAway(peer)
 	}
@@ -907,11 +1050,12 @@ func (rt *NetworkRuntime) armGraceTimerLocked(s *PeerSession) {
 		s.graceTimer.Stop()
 		s.graceTimer = nil
 	}
-	if rt.SessionIdleGrace <= 0 {
+	grace := rt.sessionIdleGrace()
+	if grace <= 0 {
 		return
 	}
 	gen := s.orphanGen
-	s.graceTimer = time.AfterFunc(rt.SessionIdleGrace, func() {
+	s.graceTimer = time.AfterFunc(grace, func() {
 		rt.expireOrphanedSession(s, gen)
 	})
 }
@@ -922,6 +1066,11 @@ func (rt *NetworkRuntime) expireOrphanedSession(s *PeerSession, gen uint64) {
 	}
 	if !s.expireOrphanTransition(gen, errors.New("session idle grace expired")) {
 		return
+	}
+	if l := rt.netLogger(); l != nil {
+		l.Warn("orphaned session grace period expired; closing session",
+			"peer", s.Peer.NodeID,
+			"session_id", s.SessionID.String())
 	}
 	rt.sessionsMu.Lock()
 	if rt.sessions[s.Peer.NodeID] == s {
@@ -985,30 +1134,39 @@ func (rt *NetworkRuntime) newPeerSessionLocked(peer model.PeerIdentity, isInitia
 		Links:        NewLinkSet(),
 	}
 
-	if rt.MuxSpec.NewPlugin != nil {
-		muxInst := rt.MuxSpec.NewPlugin().(contract.SessionMuxPlugin)
+	rt.mu.RLock()
+	muxSpec := rt.MuxSpec
+	muxCfg := rt.MuxCfg
+	pathSpec := rt.PathSpec
+	pathCfg := rt.PathCfg
+	rt.mu.RUnlock()
+
+	if muxSpec.NewPlugin != nil {
+		muxInst := muxSpec.NewPlugin().(contract.SessionMuxPlugin)
 		if prov, ok := muxInst.(contract.Provisioner); ok {
+			muxInstID := fmt.Sprintf("%s@%s", muxSpec.Type, peer.NodeID)
 			pctx := contract.ProvisionContext{
 				Context:    context.Background(),
 				NetworkID:  rt.ID,
-				InstanceID: fmt.Sprintf("%s@%s", rt.MuxSpec.Type, peer.NodeID),
-				Logger:     events.PluginLogger(rt.Logger, rt.ID, rt.MuxSpec.Type, string(peer.NodeID)),
+				InstanceID: muxInstID,
+				Logger:     withPluginLogger(rt.Logger, rt.ID, muxSpec.Type, muxInstID),
 			}
-			if err := prov.Provision(pctx, rt.MuxCfg); err != nil {
+			if err := prov.Provision(pctx, muxCfg); err != nil {
 				return nil, err
 			}
 		}
 		var pathInst contract.PathPolicyPlugin
-		if rt.PathSpec.NewPlugin != nil {
-			pathInst = rt.PathSpec.NewPlugin().(contract.PathPolicyPlugin)
+		if pathSpec.NewPlugin != nil {
+			pathInst = pathSpec.NewPlugin().(contract.PathPolicyPlugin)
 			if prov, ok := pathInst.(contract.Provisioner); ok {
+				pathInstID := fmt.Sprintf("%s@%s", pathSpec.Type, peer.NodeID)
 				pctx := contract.ProvisionContext{
 					Context:    context.Background(),
 					NetworkID:  rt.ID,
-					InstanceID: fmt.Sprintf("%s@%s", rt.PathSpec.Type, peer.NodeID),
-					Logger:     events.PluginLogger(rt.Logger, rt.ID, rt.PathSpec.Type, string(peer.NodeID)),
+					InstanceID: pathInstID,
+					Logger:     withPluginLogger(rt.Logger, rt.ID, pathSpec.Type, pathInstID),
 				}
-				if err := prov.Provision(pctx, rt.PathCfg); err != nil {
+				if err := prov.Provision(pctx, pathCfg); err != nil {
 					return nil, err
 				}
 			}
@@ -1024,6 +1182,9 @@ func (rt *NetworkRuntime) newPeerSessionLocked(peer model.PeerIdentity, isInitia
 				rt.dispatchExtDatagram(peer.NodeID, id, payload)
 			},
 			OnLinkState: func(id model.LinkID, st contract.LinkState) {
+				if l := rt.netLogger(); l != nil {
+					l.Debug("link state changed", "peer", peer.NodeID, "link_id", id, "state", st.String())
+				}
 				if st == contract.LinkDead {
 					if pl, ok := s.Links.Remove(id); ok && pl.Carrier != nil {
 						_ = pl.Carrier.Close()
@@ -1035,12 +1196,21 @@ func (rt *NetworkRuntime) newPeerSessionLocked(peer model.PeerIdentity, isInitia
 				rt.emitEvent(contract.EventLinkState, peer.NodeID, id, st)
 			},
 			OnLinkPrune: func(id model.LinkID) {
+				if l := rt.netLogger(); l != nil {
+					l.Debug("link pruned", "peer", peer.NodeID, "link_id", id)
+				}
 				if pl, ok := s.Links.Remove(id); ok && pl.Carrier != nil {
 					_ = pl.Carrier.Close()
 				}
 				rt.emitEvent(contract.EventLinkDown, peer.NodeID, id, "pruned")
 			},
 			OnPrimaryChanged: func(d contract.PathDecision) {
+				if l := rt.netLogger(); l != nil {
+					l.Info("primary path changed",
+						"peer", peer.NodeID,
+						"stream_primary", d.StreamPrimary,
+						"datagram_primary", d.DatagramPrimary)
+				}
 				rt.emitEvent(contract.EventPrimaryChanged, peer.NodeID, d.StreamPrimary, d)
 			},
 			OnEmpty: func() {
@@ -1051,6 +1221,12 @@ func (rt *NetworkRuntime) newPeerSessionLocked(peer model.PeerIdentity, isInitia
 					s.orphanGen++
 					rt.armGraceTimerLocked(s)
 					s.mu.Unlock()
+					if l := rt.netLogger(); l != nil {
+						l.Warn("session entered orphaned state; grace timer armed",
+							"peer", peer.NodeID,
+							"session_id", s.SessionID.String(),
+							"grace_ms", rt.sessionIdleGrace().Milliseconds())
+					}
 					rt.emitEvent(contract.EventSessionOrphaned, peer.NodeID, 0, s.SessionID)
 					return
 				}
@@ -1170,7 +1346,23 @@ func (rt *NetworkRuntime) attachLinkToSession(s *PeerSession, pl *PhysicalLink, 
 	}
 
 	rt.emitEvent(contract.EventLinkUp, s.Peer.NodeID, pl.ID, pl.Meta.EffectiveRemote())
+	if l := rt.netLogger(); l != nil {
+		l.Debug("link attached to session",
+			"peer", s.Peer.NodeID,
+			"session_id", s.SessionID.String(),
+			"link_id", pl.ID,
+			"direction", pl.Meta.Direction(),
+			"remote", pl.Meta.EffectiveRemote().String())
+	}
 	if prevState == contract.SessionEstablishing || prevState == contract.SessionOrphaned {
+		if l := rt.netLogger(); l != nil {
+			l.Info("session up",
+				"peer", s.Peer.NodeID,
+				"peer_name", s.Peer.DisplayName,
+				"session_id", s.SessionID.String(),
+				"link_id", pl.ID,
+				"recovered", prevState == contract.SessionOrphaned)
+		}
 		rt.emitEvent(contract.EventSessionUp, s.Peer.NodeID, pl.ID, s.SessionID)
 	}
 	return nil
@@ -1180,10 +1372,26 @@ func (rt *NetworkRuntime) handleInboundChannel(s *PeerSession, ch contract.Chann
 	spec := ch.Spec()
 	desc, codecs, handler, ok := rt.Catalog.LookupLocal(spec.ServiceID)
 	if !ok || handler == nil {
+		if l := rt.netLogger(); l != nil {
+			l.Warn("rejected inbound channel: unknown service",
+				"peer", s.Peer.NodeID,
+				"channel_id", ch.ID(),
+				"service_id", spec.ServiceID,
+				"code", 7)
+		}
 		_ = ch.Reset(7)
 		return
 	}
 	if desc.Delivery != spec.Delivery || !slices.Contains(desc.AcceptedProtos, spec.PayloadProto) {
+		if l := rt.netLogger(); l != nil {
+			l.Warn("rejected inbound channel: delivery or payload protocol mismatch",
+				"peer", s.Peer.NodeID,
+				"channel_id", ch.ID(),
+				"service_id", spec.ServiceID,
+				"delivery", spec.Delivery,
+				"proto", spec.PayloadProto,
+				"code", 2)
+		}
 		_ = ch.Reset(2)
 		return
 	}
@@ -1191,10 +1399,24 @@ func (rt *NetworkRuntime) handleInboundChannel(s *PeerSession, ch contract.Chann
 	for i := len(codecs) - 1; i >= 0; i-- {
 		wrapped, err := codecs[i].WrapChannel(context.Background(), cur, contract.CodecSideProvider)
 		if err != nil {
+			if l := rt.netLogger(); l != nil {
+				l.Warn("rejected inbound channel: codec wrap failed",
+					"peer", s.Peer.NodeID,
+					"channel_id", ch.ID(),
+					"service_id", spec.ServiceID,
+					"plugin_type", codecs[i].Type(),
+					"err", err)
+			}
 			_ = cur.Reset(7)
 			return
 		}
 		cur = wrapped
+	}
+	if l := rt.netLogger(); l != nil {
+		l.Debug("accepted inbound service channel",
+			"peer", s.Peer.NodeID,
+			"channel_id", ch.ID(),
+			"service_id", spec.ServiceID)
 	}
 	go handler(context.Background(), cur)
 }
@@ -1234,7 +1456,16 @@ func (rt *NetworkRuntime) FatalAuthError() error {
 	return rt.fatalAuthErr
 }
 
+func (rt *NetworkRuntime) clearFatalAuth() {
+	rt.fatalAuthMu.Lock()
+	rt.fatalAuthErr = nil
+	rt.fatalAuthMu.Unlock()
+}
+
 func (rt *NetworkRuntime) recordFatalAuthRejected(err error) {
+	if l := rt.netLogger(); l != nil {
+		l.Error("fatal authentication rejection across all upstreams", "err", err)
+	}
 	rt.fatalAuthMu.Lock()
 	if rt.fatalAuthErr == nil {
 		rt.fatalAuthErr = err
@@ -1322,12 +1553,32 @@ func authCodeOrDefault(err error, fallback string) string {
 	return fallback
 }
 
-// Start executes Steps 4-5 of the network lifecycle (03 §6.1).
+func (rt *NetworkRuntime) inboundCallback(inb *mountedInbound) contract.InboundRawLinkHandler {
+	return func(linkCtx context.Context, link contract.RawLink) {
+		rt.mu.RLock()
+		decs := slices.Clone(inb.decorators)
+		tags := slices.Clone(inb.tags)
+		inbID := inb.id
+		rt.mu.RUnlock()
+		_, _, err := rt.AcceptInbound(linkCtx, link, decs, tags)
+		if err != nil {
+			if l := rt.netLogger(); l != nil {
+				l.Debug("inbound link failed", "inbound_id", inbID, "err", err)
+			}
+		}
+	}
+}
+
+// Start executes Steps 4-6 of the network lifecycle (03 §6.1, 07 §4).
 func (rt *NetworkRuntime) Start(ctx context.Context) error {
 	rt.runMu.Lock()
 	defer rt.runMu.Unlock()
 	if rt.started {
 		return nil
+	}
+
+	if l := rt.netLogger(); l != nil {
+		l.Info("network starting")
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -1354,6 +1605,9 @@ func (rt *NetworkRuntime) Start(ctx context.Context) error {
 	for _, ob := range rt.orderedOutbound {
 		if st, ok := ob.plugin.(contract.Starter); ok {
 			if err := st.Start(runCtx); err != nil {
+				if l := rt.netLogger(); l != nil {
+					l.Error("network start failed: outbound start error", "plugin_id", ob.id, "err", err)
+				}
 				rollback()
 				return err
 			}
@@ -1376,10 +1630,17 @@ func (rt *NetworkRuntime) Start(ctx context.Context) error {
 		}
 		rawSock, err := ob.ListenPacket(runCtx, psm.Bind)
 		if err != nil {
+			if l := rt.netLogger(); l != nil {
+				l.Error("network start failed: listen packet socket error", "socket_id", psm.ID, "err", err)
+			}
 			rollback()
 			return err
 		}
-		shared, err := NewSharedPacketSocket(psm.ID, rawSock)
+		var sockLogger *slog.Logger
+		if rt.Logger != nil {
+			sockLogger = rt.Logger.With(slog.String("component", "packetsock"), slog.String("socket_id", psm.ID))
+		}
+		shared, err := newSharedPacketSocketWithLogger(psm.ID, rawSock, sockLogger)
 		if err != nil {
 			_ = rawSock.Close()
 			rollback()
@@ -1390,7 +1651,7 @@ func (rt *NetworkRuntime) Start(ctx context.Context) error {
 		rt.mu.Unlock()
 	}
 
-	// Start order: auth -> services -> discovery -> inbounds (03 §6.1).
+	// Start order: auth -> codecs -> decorators -> transportConns -> services -> discovery -> inbounds (03 §6.1, 07 §4).
 	var startedPlugins []contract.Plugin
 	stopStarted := func() {
 		for i := len(startedPlugins) - 1; i >= 0; i-- {
@@ -1399,44 +1660,118 @@ func (rt *NetworkRuntime) Start(ctx context.Context) error {
 			}
 		}
 	}
+	startPlugin := func(p contract.Plugin) error {
+		if p == nil {
+			return nil
+		}
+		if st, ok := p.(contract.Starter); ok {
+			if err := st.Start(runCtx); err != nil {
+				return err
+			}
+			startedPlugins = append(startedPlugins, p)
+		}
+		return nil
+	}
 
-	if st, ok := rt.Auth.(contract.Starter); ok {
-		if err := st.Start(runCtx); err != nil {
+	if err := startPlugin(rt.Auth); err != nil {
+		if l := rt.netLogger(); l != nil {
+			l.Error("network start failed: auth start error", "err", err)
+		}
+		rollback()
+		return err
+	}
+
+	// Start codecs before services (07 §4).
+	for _, svc := range rt.Services {
+		for _, cd := range svc.codecs {
+			if err := startPlugin(cd); err != nil {
+				if l := rt.netLogger(); l != nil {
+					l.Error("network start failed: codec start error", "plugin_type", cd.Type(), "err", err)
+				}
+				stopStarted()
+				rollback()
+				return err
+			}
+		}
+	}
+
+	// Start decorators (inbounds, upstreams.bootstrap, dial_profiles) before services/inbounds/Conn (07 §4).
+	for _, inb := range rt.Inbounds {
+		for _, dec := range inb.decorators {
+			if err := startPlugin(dec); err != nil {
+				if l := rt.netLogger(); l != nil {
+					l.Error("network start failed: inbound decorator start error", "inbound_id", inb.id, "plugin_type", dec.Type(), "err", err)
+				}
+				stopStarted()
+				rollback()
+				return err
+			}
+		}
+	}
+	for _, up := range rt.Upstreams {
+		for _, bc := range up.Bootstrap {
+			for _, dec := range bc.Decorators {
+				if err := startPlugin(dec); err != nil {
+					if l := rt.netLogger(); l != nil {
+						l.Error("network start failed: upstream decorator start error", "upstream_id", up.ID, "plugin_type", dec.Type(), "err", err)
+					}
+					stopStarted()
+					rollback()
+					return err
+				}
+			}
+		}
+	}
+	for _, dp := range rt.DialProfiles {
+		for _, dec := range dp.Decorators {
+			if err := startPlugin(dec); err != nil {
+				if l := rt.netLogger(); l != nil {
+					l.Error("network start failed: dial_profile decorator start error", "plugin_type", dec.Type(), "err", err)
+				}
+				stopStarted()
+				rollback()
+				return err
+			}
+		}
+	}
+	for _, tc := range rt.transportConns {
+		if err := startPlugin(tc); err != nil {
+			if l := rt.netLogger(); l != nil {
+				l.Error("network start failed: transport connector start error", "plugin_type", tc.Type(), "err", err)
+			}
+			stopStarted()
 			rollback()
 			return err
 		}
-		startedPlugins = append(startedPlugins, rt.Auth)
 	}
+
 	for _, svc := range rt.Services {
-		if st, ok := svc.service.(contract.Starter); ok {
-			if err := st.Start(runCtx); err != nil {
-				stopStarted()
-				rollback()
-				return err
+		if err := startPlugin(svc.service); err != nil {
+			if l := rt.netLogger(); l != nil {
+				l.Error("network start failed: service start error", "plugin_id", svc.id, "err", err)
 			}
-			startedPlugins = append(startedPlugins, svc.service)
+			stopStarted()
+			rollback()
+			return err
 		}
 	}
 	for _, disc := range rt.Discovery {
-		if st, ok := disc.plugin.(contract.Starter); ok {
-			if err := st.Start(runCtx); err != nil {
-				stopStarted()
-				rollback()
-				return err
+		if err := startPlugin(disc.plugin); err != nil {
+			if l := rt.netLogger(); l != nil {
+				l.Error("network start failed: discovery start error", "plugin_id", disc.id, "err", err)
 			}
-			startedPlugins = append(startedPlugins, disc.plugin)
+			stopStarted()
+			rollback()
+			return err
 		}
 	}
 
 	var startedInbounds []contract.TransportListener
 	for _, inb := range rt.Inbounds {
-		inbCopy := inb
-		if err := inb.listener.Listen(runCtx, func(linkCtx context.Context, link contract.RawLink) {
-			_, _, err := rt.AcceptInbound(linkCtx, link, inbCopy.decorators, inbCopy.tags)
-			if err != nil && rt.Logger != nil {
-				rt.Logger.Debug("inbound link failed", "inbound_id", inbCopy.id, "err", err)
+		if err := inb.listener.Listen(runCtx, rt.inboundCallback(inb)); err != nil {
+			if l := rt.netLogger(); l != nil {
+				l.Error("network start failed: inbound listener error", "inbound_id", inb.id, "err", err)
 			}
-		}); err != nil {
 			for i := len(startedInbounds) - 1; i >= 0; i-- {
 				_ = startedInbounds[i].Close()
 			}
@@ -1454,10 +1789,17 @@ func (rt *NetworkRuntime) Start(ctx context.Context) error {
 	rt.Conn.Start(runCtx)
 
 	rt.started = true
+	if l := rt.netLogger(); l != nil {
+		l.Info("network started",
+			"inbounds", len(rt.Inbounds),
+			"services", len(rt.Services),
+			"discovery", len(rt.Discovery),
+			"upstreams", len(rt.Upstreams))
+	}
 	return nil
 }
 
-// Stop gracefully stops the network runtime in 03 §6.2 order.
+// Stop gracefully stops the network runtime in 03 §6.2 & 07 §4 order.
 func (rt *NetworkRuntime) Stop(ctx context.Context) error {
 	rt.runMu.Lock()
 	if !rt.started {
@@ -1468,12 +1810,29 @@ func (rt *NetworkRuntime) Stop(ctx context.Context) error {
 	cancel := rt.cancel
 	rt.runMu.Unlock()
 
+	if l := rt.netLogger(); l != nil {
+		l.Info("network stopping")
+	}
+
 	// 1. Stop ConnectionManager and close inbound listeners.
 	if rt.Conn != nil {
 		rt.Conn.Stop()
 	}
-	for _, inb := range rt.Inbounds {
+	rt.mu.RLock()
+	inbounds := slices.Clone(rt.Inbounds)
+	discovery := slices.Clone(rt.Discovery)
+	services := slices.Clone(rt.Services)
+	upstreams := slices.Clone(rt.Upstreams)
+	dialProfiles := slices.Clone(rt.DialProfiles)
+	transportConns := slices.Clone(rt.transportConns)
+	outbounds := slices.Clone(rt.orderedOutbound)
+	rt.mu.RUnlock()
+
+	for _, inb := range inbounds {
 		_ = inb.listener.Close()
+		if st, ok := inb.listener.(contract.Stopper); ok {
+			_ = st.Stop(ctx)
+		}
 	}
 
 	// 2. Send going_away on active ControlChannels (best effort).
@@ -1497,24 +1856,63 @@ func (rt *NetworkRuntime) Stop(ctx context.Context) error {
 	}
 
 	// 3. Stop discovery and services.
-	for i := len(rt.Discovery) - 1; i >= 0; i-- {
-		if st, ok := rt.Discovery[i].plugin.(contract.Stopper); ok {
+	for i := len(discovery) - 1; i >= 0; i-- {
+		if st, ok := discovery[i].plugin.(contract.Stopper); ok {
 			_ = st.Stop(ctx)
 		}
 	}
-	for i := len(rt.Services) - 1; i >= 0; i-- {
-		if st, ok := rt.Services[i].service.(contract.Stopper); ok {
+	for i := len(services) - 1; i >= 0; i-- {
+		if st, ok := services[i].service.(contract.Stopper); ok {
 			_ = st.Stop(ctx)
 		}
 	}
 
-	// 4. Close sessions, control controller, shared sockets, outbounds, and auth.
+	// 4. Close sessions and control controller.
 	for _, s := range sessions {
 		rt.closeAndRemoveSession(s, errors.New("shutdown"))
 	}
 	if rt.Control != nil {
 		rt.Control.Close()
 	}
+
+	// 5. Stop codecs, decorators (inbounds, upstreams.bootstrap, dial_profiles), and transportConns (07 §4).
+	for i := len(services) - 1; i >= 0; i-- {
+		for j := len(services[i].codecs) - 1; j >= 0; j-- {
+			if st, ok := services[i].codecs[j].(contract.Stopper); ok {
+				_ = st.Stop(ctx)
+			}
+		}
+	}
+	for i := len(dialProfiles) - 1; i >= 0; i-- {
+		for j := len(dialProfiles[i].Decorators) - 1; j >= 0; j-- {
+			if st, ok := dialProfiles[i].Decorators[j].(contract.Stopper); ok {
+				_ = st.Stop(ctx)
+			}
+		}
+	}
+	for i := len(upstreams) - 1; i >= 0; i-- {
+		for j := len(upstreams[i].Bootstrap) - 1; j >= 0; j-- {
+			for k := len(upstreams[i].Bootstrap[j].Decorators) - 1; k >= 0; k-- {
+				if st, ok := upstreams[i].Bootstrap[j].Decorators[k].(contract.Stopper); ok {
+					_ = st.Stop(ctx)
+				}
+			}
+		}
+	}
+	for i := len(inbounds) - 1; i >= 0; i-- {
+		for j := len(inbounds[i].decorators) - 1; j >= 0; j-- {
+			if st, ok := inbounds[i].decorators[j].(contract.Stopper); ok {
+				_ = st.Stop(ctx)
+			}
+		}
+	}
+	for i := len(transportConns) - 1; i >= 0; i-- {
+		if st, ok := transportConns[i].(contract.Stopper); ok {
+			_ = st.Stop(ctx)
+		}
+	}
+
+	// 6. Close shared sockets, outbounds, and auth.
 	rt.mu.Lock()
 	for id, sock := range rt.Sockets {
 		_ = sock.Close()
@@ -1522,8 +1920,8 @@ func (rt *NetworkRuntime) Stop(ctx context.Context) error {
 	}
 	rt.mu.Unlock()
 
-	for i := len(rt.orderedOutbound) - 1; i >= 0; i-- {
-		if st, ok := rt.orderedOutbound[i].plugin.(contract.Stopper); ok {
+	for i := len(outbounds) - 1; i >= 0; i-- {
+		if st, ok := outbounds[i].plugin.(contract.Stopper); ok {
 			_ = st.Stop(ctx)
 		}
 	}
@@ -1532,6 +1930,9 @@ func (rt *NetworkRuntime) Stop(ctx context.Context) error {
 	}
 	if cancel != nil {
 		cancel()
+	}
+	if l := rt.netLogger(); l != nil {
+		l.Info("network stopped")
 	}
 	return nil
 }
@@ -1701,4 +2102,17 @@ func (h *runtimeControlHost) DispatchSignal(ctx context.Context, msg contract.Si
 
 func (h *runtimeControlHost) CloseSessionGoingAway(peer model.NodeID, sessionID model.SessionID, reason string) {
 	h.rt.CloseSessionGoingAway(peer, sessionID, reason)
+}
+
+// InboundListeners returns a snapshot slice of currently mounted inbound TransportListeners.
+func (rt *NetworkRuntime) InboundListeners() []contract.TransportListener {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	out := make([]contract.TransportListener, 0, len(rt.Inbounds))
+	for _, inb := range rt.Inbounds {
+		if inb != nil && inb.listener != nil {
+			out = append(out, inb.listener)
+		}
+	}
+	return out
 }

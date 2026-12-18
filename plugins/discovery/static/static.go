@@ -1,12 +1,14 @@
 package static
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -28,27 +30,31 @@ func init() {
 	})
 }
 
-// Plugin implements DiscoveryPlugin for static candidate publishing.
+// Plugin implements DiscoveryPlugin and Reloadable for static candidate publishing.
 type Plugin struct {
-	mu           sync.Mutex
-	cfg          Config
-	instanceID   string
-	host         contract.NetworkHost
-	started      bool
-	publishedIDs []string
+	mu         sync.Mutex
+	cfg        Config
+	instanceID string
+	logger     *slog.Logger
+	host       contract.NetworkHost
+	started    bool
+	published  map[string]model.Candidate
 }
+
+var _ contract.Reloadable = (*Plugin)(nil)
 
 // New creates an unprovisioned discovery.static plugin instance.
 func New() *Plugin {
-	return &Plugin{}
+	return &Plugin{
+		logger: slog.Default(),
+	}
 }
 
 func (p *Plugin) Type() string {
 	return PluginType
 }
 
-// Provision stores and validates the plugin configuration.
-func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+func parseConfig(rawCfg any) (Config, error) {
 	var cfg Config
 	switch v := rawCfg.(type) {
 	case nil:
@@ -59,9 +65,27 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	case Config:
 		cfg = v
 	default:
-		return fmt.Errorf("discovery.static: unexpected config type %T", rawCfg)
+		return Config{}, fmt.Errorf("discovery.static: unexpected config type %T", rawCfg)
 	}
 	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	if cfg.Candidates != nil {
+		cloned := make([]StaticCandidate, len(cfg.Candidates))
+		for i, sc := range cfg.Candidates {
+			sc.Spec = slices.Clone(sc.Spec)
+			sc.Tags = slices.Clone(sc.Tags)
+			cloned[i] = sc
+		}
+		cfg.Candidates = cloned
+	}
+	return cfg, nil
+}
+
+// Provision stores and validates the plugin configuration.
+func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, err := parseConfig(rawCfg)
+	if err != nil {
 		return err
 	}
 
@@ -73,6 +97,9 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	p.mu.Lock()
 	p.cfg = cfg
 	p.instanceID = instID
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
 	p.mu.Unlock()
 	return nil
 }
@@ -87,27 +114,162 @@ func (p *Plugin) BindNetworkHost(h contract.NetworkHost) {
 // Start publishes all configured static candidates for the local node.
 func (p *Plugin) Start(_ context.Context) error {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	if p.started {
-		p.mu.Unlock()
 		return nil
 	}
 	h := p.host
-	cfg := p.cfg
+	if h == nil {
+		return errors.New("discovery.static: NetworkHost is not bound")
+	}
 	instID := p.instanceID
 	if instID == "" {
 		instID = PluginType
 	}
-	if h == nil {
-		p.mu.Unlock()
-		return errors.New("discovery.static: NetworkHost is not bound")
-	}
-	p.started = true
-	p.mu.Unlock()
+	logger := p.logger
 
 	localNode := h.Local().NodeID
-	now := time.Now()
-	published := make([]string, 0, len(cfg.Candidates))
+	nextMap, nextOrder := buildCandidates(p.cfg, localNode, instID, time.Now())
+
+	for _, id := range nextOrder {
+		cand := nextMap[id]
+		h.PublishCandidate(cand)
+		if logger != nil {
+			logger.Debug("published static candidate",
+				"candidate_id", cand.ID,
+				"handler_type", cand.HandlerType,
+				"priority", cand.Priority,
+				"scope", cand.Scope)
+		}
+	}
+
+	p.started = true
+	p.published = nextMap
+
+	if logger != nil {
+		logger.Info("discovery.static published candidates", "count", len(nextOrder))
+	}
+	return nil
+}
+
+// Reload validates newCfg and incrementally withdraws removed/changed candidates and publishes added/changed ones.
+func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, err := parseConfig(rawCfg)
+	if err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
+	if ctx.InstanceID != "" {
+		p.instanceID = ctx.InstanceID
+	}
+	p.cfg = cfg
+	if !p.started || p.host == nil {
+		return nil
+	}
+	h := p.host
+	instID := p.instanceID
+	if instID == "" {
+		instID = PluginType
+	}
+	logger := p.logger
+	oldMap := p.published
+
+	nextMap, nextOrder := buildCandidates(cfg, h.Local().NodeID, instID, time.Now())
+
+	var toWithdraw []string
+	for oldID, oldCand := range oldMap {
+		nextCand, exists := nextMap[oldID]
+		if !exists || !candidateContentEqual(oldCand, nextCand) {
+			toWithdraw = append(toWithdraw, oldID)
+		}
+	}
+	slices.Sort(toWithdraw)
+
+	var toPublish []model.Candidate
+	for _, id := range nextOrder {
+		nextCand := nextMap[id]
+		oldCand, existed := oldMap[id]
+		if !existed || !candidateContentEqual(oldCand, nextCand) {
+			toPublish = append(toPublish, nextCand)
+		}
+	}
+
+	for _, id := range toWithdraw {
+		h.WithdrawCandidate(id)
+		if logger != nil {
+			logger.Debug("withdrew static candidate on reload", "candidate_id", id)
+		}
+	}
+	for _, cand := range toPublish {
+		h.PublishCandidate(cand)
+		if logger != nil {
+			logger.Debug("published static candidate on reload",
+				"candidate_id", cand.ID,
+				"handler_type", cand.HandlerType,
+				"priority", cand.Priority,
+				"scope", cand.Scope)
+		}
+	}
+	p.published = nextMap
+
+	if logger != nil {
+		logger.Info("discovery.static reloaded",
+			"published", len(toPublish),
+			"withdrawn", len(toWithdraw),
+			"total", len(nextOrder))
+	}
+	return nil
+}
+
+// Stop idempotently withdraws all candidates published by this plugin instance.
+func (p *Plugin) Stop(_ context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !p.started {
+		return nil
+	}
+	p.started = false
+	h := p.host
+	logger := p.logger
+	oldMap := p.published
+	p.published = nil
+
+	if h != nil {
+		ids := make([]string, 0, len(oldMap))
+		for id := range oldMap {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			h.WithdrawCandidate(id)
+		}
+	}
+	if logger != nil {
+		logger.Info("discovery.static withdrew candidates", "count", len(oldMap))
+	}
+	return nil
+}
+
+func buildCandidates(cfg Config, localNode model.NodeID, instID string, now time.Time) (map[string]model.Candidate, []string) {
+	out := make(map[string]model.Candidate, len(cfg.Candidates))
+	order := make([]string, 0, len(cfg.Candidates))
 	usedIDs := make(map[string]bool, len(cfg.Candidates))
+
+	// Pre-populate all explicit candidate IDs so auto-derived IDs for earlier entries
+	// can never collide with an explicit ID specified on a later entry.
+	for _, sc := range cfg.Candidates {
+		if sc.ID != "" {
+			usedIDs[sc.ID] = true
+		}
+	}
 
 	for i, sc := range cfg.Candidates {
 		scope := sc.Scope
@@ -118,11 +280,11 @@ func (p *Plugin) Start(_ context.Context) error {
 		id := sc.ID
 		if id == "" {
 			id = deriveCandidateID(localNode, sc.HandlerType, specCopy)
-			if usedIDs[id] {
-				id = deriveCandidateID(localNode, fmt.Sprintf("%s#%d", sc.HandlerType, i), specCopy)
+			for attempt := 0; usedIDs[id]; attempt++ {
+				id = deriveCandidateID(localNode, fmt.Sprintf("%s#%d#%d", sc.HandlerType, i, attempt), specCopy)
 			}
+			usedIDs[id] = true
 		}
-		usedIDs[id] = true
 
 		cand := model.Candidate{
 			ID:           id,
@@ -138,43 +300,27 @@ func (p *Plugin) Start(_ context.Context) error {
 			TTLMs:        sc.TTLMs,
 			IssuedAt:     now,
 		}
-		h.PublishCandidate(cand)
-		published = append(published, id)
+		out[id] = cand
+		order = append(order, id)
 	}
-
-	p.mu.Lock()
-	if p.started {
-		p.publishedIDs = published
-	} else {
-		p.mu.Unlock()
-		for _, id := range published {
-			h.WithdrawCandidate(id)
-		}
-		return nil
-	}
-	p.mu.Unlock()
-	return nil
+	return out, order
 }
 
-// Stop idempotently withdraws all candidates published by this plugin instance.
-func (p *Plugin) Stop(_ context.Context) error {
-	p.mu.Lock()
-	if !p.started {
-		p.mu.Unlock()
-		return nil
+func candidateContentEqual(a, b model.Candidate) bool {
+	if a.ID != b.ID ||
+		a.TargetNode != b.TargetNode ||
+		a.HandlerType != b.HandlerType ||
+		a.Priority != b.Priority ||
+		a.IsRelay != b.IsRelay ||
+		a.CostWeight != b.CostWeight ||
+		a.Scope != b.Scope ||
+		a.TTLMs != b.TTLMs {
+		return false
 	}
-	p.started = false
-	h := p.host
-	ids := p.publishedIDs
-	p.publishedIDs = nil
-	p.mu.Unlock()
-
-	if h != nil {
-		for _, id := range ids {
-			h.WithdrawCandidate(id)
-		}
+	if !slices.Equal(a.Tags, b.Tags) {
+		return false
 	}
-	return nil
+	return bytes.Equal(canonicalJSON(a.Spec), canonicalJSON(b.Spec))
 }
 
 func canonicalJSON(raw json.RawMessage) []byte {
