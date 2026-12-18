@@ -29,8 +29,8 @@ const (
 	IKCP_INTERVAL    = 100    // default flush interval (ms)
 	IKCP_OVERHEAD    = 24     // 24-byte KCP segment header
 	IKCP_DEADLINK    = 20     // retransmit count before marking deadlink
-	IKCP_THRESH_INIT = 2      // initial slow-start threshold (packets)
-	IKCP_THRESH_MIN  = 2      // minimum slow-start threshold (packets)
+	IKCP_THRESH_INIT = 16     // initial slow-start threshold (packets, RFC 5681 style slow-start before AIMD)
+	IKCP_THRESH_MIN  = 2      // minimum slow-start threshold on loss (packets)
 	IKCP_PROBE_INIT  = 7000   // initial zero-window probe interval (ms)
 	IKCP_PROBE_LIMIT = 120000 // maximum zero-window probe interval (ms)
 	IKCP_SN_OFFSET   = 12     // byte offset of sn in the 24-byte wire header

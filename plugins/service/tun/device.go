@@ -2,6 +2,7 @@ package tun
 
 import (
 	"fmt"
+	"log/slog"
 	"net/netip"
 
 	"ConnectWithMe/core/contract"
@@ -29,6 +30,7 @@ type DeviceOptions struct {
 	Routes     []netip.Prefix
 	AutoSetup  bool
 	WintunDLL  string
+	Logger     *slog.Logger
 }
 
 // DeviceFactory constructs a TUNDevice for a service.tun instance.

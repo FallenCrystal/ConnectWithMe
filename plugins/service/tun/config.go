@@ -15,14 +15,16 @@ import (
 const (
 	TypeTUN = "service.tun"
 
-	defaultServiceID          model.ServiceID = "tun.l3"
-	defaultKindTUN                            = "l3.tun"
-	defaultMTU                                = 1280
-	minIPv4MTU                                = 576
-	minIPv6MTU                                = 1280
-	maxTUNMTU                                 = 4096
-	defaultChannelIdleTimeout                 = 5 * time.Minute
-	peerTxQueueDepth                          = 64
+	defaultServiceID            model.ServiceID = "tun.l3"
+	defaultKindTUN                              = "l3.tun"
+	defaultMTU                                  = 1280
+	defaultSingleFragmentUDPMTU                 = 1192 // 1232B UDP - 5B UDP hdr - 25B Noise - 10B DATAGRAM hdr
+	defaultUDPMaxDatagramBytes                  = 1232
+	minIPv4MTU                                  = 576
+	minIPv6MTU                                  = 1280
+	maxTUNMTU                                   = 4096
+	defaultChannelIdleTimeout                   = 5 * time.Minute
+	peerTxQueueDepth                            = 64
 
 	resetCodeProtocolError uint32 = 2
 	resetCodeIdleTimeout   uint32 = 4

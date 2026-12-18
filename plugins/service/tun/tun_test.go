@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1138,4 +1141,339 @@ func TestTUN_DeterministicAutoSubnetMesh(t *testing.T) {
 	if !bytes.Equal(got, pkt) {
 		t.Fatalf("auto-subnet packet mismatch")
 	}
+}
+
+type tunSyncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *tunSyncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *tunSyncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestTUN_ReloadInPlacePeerRoutesMetadataAndIdleTimeout(t *testing.T) {
+	peerA := model.PeerIdentity{NodeID: "n_rel_a", DisplayName: "NodeA"}
+	peerB := model.PeerIdentity{NodeID: "n_rel_b", DisplayName: "NodeB"}
+	hostA, hostB, cleanup := setupTUNMuxPair(t, peerA, peerB)
+	defer cleanup()
+
+	var factoryCallsA atomic.Int32
+	memA := tun.NewMemoryTUNDevice("reloadA", 1280)
+	memB := tun.NewMemoryTUNDevice("reloadB", 1280)
+
+	plugA := tun.NewWithDeviceFactory(func(opts tun.DeviceOptions) (tun.TUNDevice, error) {
+		factoryCallsA.Add(1)
+		return memA, nil
+	})
+	plugB := tun.NewWithDeviceFactory(func(opts tun.DeviceOptions) (tun.TUNDevice, error) {
+		return memB, nil
+	})
+
+	cfgA := &tun.Config{
+		ServiceID:          "tun.reload",
+		Addresses:          schema.CIDRList{mustCIDR(t, "10.99.0.1/24")},
+		MTU:                1280,
+		ChannelIdleTimeout: schema.Duration(5 * time.Minute),
+		Peers: []tun.PeerRouteConfig{
+			{NodeID: peerB.NodeID, AllowedCIDRs: schema.CIDRList{mustCIDR(t, "10.99.0.2/32")}},
+		},
+		Metadata: map[string]any{"env": "v1"},
+	}
+	cfgB := &tun.Config{
+		ServiceID: "tun.reload",
+		Addresses: schema.CIDRList{mustCIDR(t, "10.99.0.2/24")},
+		MTU:       1280,
+		Peers: []tun.PeerRouteConfig{
+			{NodeID: peerA.NodeID, AllowedCIDRs: schema.CIDRList{mustCIDR(t, "10.99.0.1/32")}},
+		},
+	}
+
+	if err := plugA.Provision(contract.ProvisionContext{Context: context.Background()}, cfgA); err != nil {
+		t.Fatalf("Provision A: %v", err)
+	}
+	if err := plugB.Provision(contract.ProvisionContext{Context: context.Background()}, cfgB); err != nil {
+		t.Fatalf("Provision B: %v", err)
+	}
+	plugA.BindNetworkHost(hostA)
+	plugB.BindNetworkHost(hostB)
+
+	if err := plugA.Start(context.Background()); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	defer func() { _ = plugA.Stop(context.Background()) }()
+	if err := plugB.Start(context.Background()); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	defer func() { _ = plugB.Stop(context.Background()) }()
+	time.Sleep(80 * time.Millisecond)
+
+	origDev := plugA.Device()
+	ipA := netip.MustParseAddr("10.99.0.1")
+	ipB := netip.MustParseAddr("10.99.0.2")
+	ipB2 := netip.MustParseAddr("10.99.0.20")
+
+	// Establish active channel A <-> B before Reload.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	initPkt := buildIPv4Packet(ipA, ipB, []byte("before-reload"))
+	if err := memA.InjectInbound(initPkt); err != nil {
+		t.Fatalf("inject initPkt: %v", err)
+	}
+	gotB, err := memB.ReceiveOutbound(ctx)
+	if err != nil || !bytes.Equal(gotB, initPkt) {
+		t.Fatalf("initial A->B packet failed: err=%v", err)
+	}
+
+	// Unrouted 10.99.0.20 before Reload must increment DroppedNoRoute.
+	noRouteBefore := plugA.Stats().DroppedNoRoute
+	if err := memA.InjectInbound(buildIPv4Packet(ipA, ipB2, []byte("no-route-yet"))); err != nil {
+		t.Fatalf("inject unrouted: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && plugA.Stats().DroppedNoRoute == noRouteBefore {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if plugA.Stats().DroppedNoRoute <= noRouteBefore {
+		t.Fatal("expected DroppedNoRoute before hot-reload")
+	}
+
+	// 1. Hot-reload A in place: expand peerB CIDRs to include 10.99.0.20/32 + update metadata & idle timeout.
+	cfgA2 := *cfgA
+	cfgA2.ChannelIdleTimeout = schema.Duration(2 * time.Minute)
+	cfgA2.Peers = []tun.PeerRouteConfig{
+		{NodeID: peerB.NodeID, AllowedCIDRs: schema.CIDRList{mustCIDR(t, "10.99.0.2/32"), mustCIDR(t, "10.99.0.20/32")}},
+	}
+	cfgA2.Metadata = map[string]any{"env": "v2", "tier": "gold"}
+
+	if err := plugA.Reload(contract.ProvisionContext{Context: context.Background()}, &cfgA2); err != nil {
+		t.Fatalf("Reload A (hot peer+metadata update): %v", err)
+	}
+	if plugA.Device() != origDev || factoryCallsA.Load() != 1 {
+		t.Fatalf("expected TUN device kept intact across in-place Reload (factoryCalls=%d)", factoryCallsA.Load())
+	}
+
+	// Verify updated descriptor metadata was republished without dropping service.
+	desc, ok := hostA.catalog.Lookup(peerA.NodeID, "tun.reload")
+	if !ok {
+		t.Fatal("expected tun.reload still published after Reload")
+	}
+	if desc.Metadata["env"] != "v2" || desc.Metadata["tier"] != "gold" || desc.Metadata["interface"] != "reloadA" {
+		t.Fatalf("unexpected republished metadata: %+v", desc.Metadata)
+	}
+
+	// Verify A->B traffic to newly added 10.99.0.20 AND B->A traffic sourced from 10.99.0.20 both succeed!
+	pktToB2 := buildIPv4Packet(ipA, ipB2, []byte("after-reload-dst"))
+	if err := memA.InjectInbound(pktToB2); err != nil {
+		t.Fatalf("inject pktToB2: %v", err)
+	}
+	gotB2, err := memB.ReceiveOutbound(ctx)
+	if err != nil || !bytes.Equal(gotB2, pktToB2) {
+		t.Fatalf("expected routed pktToB2 after Reload, err=%v", err)
+	}
+
+	pktFromB2 := buildIPv4Packet(ipB2, ipA, []byte("after-reload-src"))
+	if err := memB.InjectInbound(pktFromB2); err != nil {
+		t.Fatalf("inject pktFromB2: %v", err)
+	}
+	gotA2, err := memA.ReceiveOutbound(ctx)
+	if err != nil || !bytes.Equal(gotA2, pktFromB2) {
+		t.Fatalf("expected anti-spoof allowed pktFromB2 after Reload, err=%v", err)
+	}
+
+	// 2. Hot-reload A removing peerB -> active peer channel must be closed and packets dropped!
+	cfgARevoke := cfgA2
+	cfgARevoke.Peers = nil
+	if err := plugA.Reload(contract.ProvisionContext{Context: context.Background()}, &cfgARevoke); err != nil {
+		t.Fatalf("Reload A (revoke peerB): %v", err)
+	}
+	noRouteAfterRevoke := plugA.Stats().DroppedNoRoute
+	if err := memA.InjectInbound(buildIPv4Packet(ipA, ipB, []byte("revoked-peer"))); err != nil {
+		t.Fatalf("inject revoked-peer: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && plugA.Stats().DroppedNoRoute == noRouteAfterRevoke {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if plugA.Stats().DroppedNoRoute <= noRouteAfterRevoke {
+		t.Fatal("expected DroppedNoRoute after peerB removed by Reload")
+	}
+
+	// 3. Hot-reload A re-adding peerB via PeerName ("NodeB") -> PeerName rule reconciled from active session!
+	cfgAByName := cfgA2
+	cfgAByName.Peers = []tun.PeerRouteConfig{
+		{PeerName: "NodeB", AllowedCIDRs: schema.CIDRList{mustCIDR(t, "10.99.0.2/32")}},
+	}
+	if err := plugA.Reload(contract.ProvisionContext{Context: context.Background()}, &cfgAByName); err != nil {
+		t.Fatalf("Reload A (re-add via PeerName): %v", err)
+	}
+	pktByName := buildIPv4Packet(ipA, ipB, []byte("readded-by-name"))
+	if err := memA.InjectInbound(pktByName); err != nil {
+		t.Fatalf("inject pktByName: %v", err)
+	}
+	gotByName, err := memB.ReceiveOutbound(ctx)
+	if err != nil || !bytes.Equal(gotByName, pktByName) {
+		t.Fatalf("expected packet routed after PeerName Reload, err=%v", err)
+	}
+
+	// 4. Hot-reload ChannelIdleTimeout down to 60ms -> verify live idle timer closes channel promptly.
+	cfgShortIdle := cfgAByName
+	cfgShortIdle.ChannelIdleTimeout = schema.Duration(60 * time.Millisecond)
+	if err := plugA.Reload(contract.ProvisionContext{Context: context.Background()}, &cfgShortIdle); err != nil {
+		t.Fatalf("Reload A (short idle timeout): %v", err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	// Sending another packet after idle eviction should transparently reopen a fresh channel and still deliver!
+	pktAfterIdle := buildIPv4Packet(ipA, ipB, []byte("reopened-after-idle"))
+	if err := memA.InjectInbound(pktAfterIdle); err != nil {
+		t.Fatalf("inject pktAfterIdle: %v", err)
+	}
+	gotAfterIdle, err := memB.ReceiveOutbound(ctx)
+	if err != nil || !bytes.Equal(gotAfterIdle, pktAfterIdle) {
+		t.Fatalf("expected packet delivered after idle reload cycle, err=%v", err)
+	}
+}
+
+func TestTUN_ReloadRequiresRestartOnStructuralChanges(t *testing.T) {
+	peerA := model.PeerIdentity{NodeID: "n_struct_a", DisplayName: "StructA"}
+	peerB := model.PeerIdentity{NodeID: "n_struct_b", DisplayName: "StructB"}
+	hostA, _, cleanup := setupTUNMuxPair(t, peerA, peerB)
+	defer cleanup()
+
+	memA := tun.NewMemoryTUNDevice("structA", 1280)
+	plugA := tun.NewWithDeviceFactory(func(opts tun.DeviceOptions) (tun.TUNDevice, error) {
+		return memA, nil
+	})
+
+	autoTrue := true
+	autoFalse := false
+	baseCfg := tun.Config{
+		ServiceID:     "tun.struct",
+		Kind:          "l3.tun",
+		InterfaceName: "tun0",
+		Addresses:     schema.CIDRList{mustCIDR(t, "10.99.0.1/24")},
+		MTU:           1280,
+		AutoSetup:     &autoTrue,
+		Peers: []tun.PeerRouteConfig{
+			{NodeID: peerB.NodeID, AllowedCIDRs: schema.CIDRList{mustCIDR(t, "10.99.0.2/32")}},
+		},
+	}
+
+	if err := plugA.Provision(contract.ProvisionContext{Context: context.Background()}, &baseCfg); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	plugA.BindNetworkHost(hostA)
+	if err := plugA.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = plugA.Stop(context.Background()) }()
+
+	autoSub := mustCIDR(t, "10.88.0.0/16")
+	structuralCases := []struct {
+		name string
+		mod  func(*tun.Config)
+	}{
+		{"mtu_change", func(c *tun.Config) { c.MTU = 1180 }},
+		{"addresses_change", func(c *tun.Config) { c.Addresses = schema.CIDRList{mustCIDR(t, "10.99.0.9/24")} }},
+		{"auto_subnet_change", func(c *tun.Config) { c.AutoSubnet = &autoSub }},
+		{"interface_name_change", func(c *tun.Config) { c.InterfaceName = "tun1" }},
+		{"auto_setup_change", func(c *tun.Config) { c.AutoSetup = &autoFalse }},
+		{"wintun_dll_change", func(c *tun.Config) { c.WintunDLL = "./custom_wintun.dll" }},
+		{"service_id_change", func(c *tun.Config) { c.ServiceID = "tun.other" }},
+		{"kind_change", func(c *tun.Config) { c.Kind = "l3.vpn" }},
+	}
+
+	for _, tc := range structuralCases {
+		t.Run(tc.name, func(t *testing.T) {
+			next := baseCfg
+			tc.mod(&next)
+			err := plugA.Reload(contract.ProvisionContext{Context: context.Background()}, &next)
+			if !errors.Is(err, contract.ErrReloadRequiresRestart) {
+				t.Fatalf("Reload(%s) = %v, want contract.ErrReloadRequiresRestart", tc.name, err)
+			}
+		})
+	}
+
+	// Invalid config must fail validation (NOT ErrReloadRequiresRestart) and leave live plugin healthy.
+	badCfg := baseCfg
+	badCfg.MTU = 99999
+	err := plugA.Reload(contract.ProvisionContext{Context: context.Background()}, &badCfg)
+	if err == nil || errors.Is(err, contract.ErrReloadRequiresRestart) {
+		t.Fatalf("expected validation error (not ErrReloadRequiresRestart) for invalid MTU, got %v", err)
+	}
+	if plugA.Device() != memA {
+		t.Fatal("failed Reload must leave TUN device intact")
+	}
+}
+
+func TestTUN_MTUFragmentationWarning(t *testing.T) {
+	t.Run("warns_when_mtu_above_1192", func(t *testing.T) {
+		peerA := model.PeerIdentity{NodeID: "n_warn_a", DisplayName: "WarnA"}
+		peerB := model.PeerIdentity{NodeID: "n_warn_b", DisplayName: "WarnB"}
+		hostA, _, cleanup := setupTUNMuxPair(t, peerA, peerB)
+		defer cleanup()
+
+		var logBuf tunSyncBuf
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+		mem := tun.NewMemoryTUNDevice("warnTun", 1280)
+		plug := tun.NewWithDeviceFactory(func(opts tun.DeviceOptions) (tun.TUNDevice, error) { return mem, nil })
+		cfg := &tun.Config{
+			ServiceID: "tun.warn",
+			Addresses: schema.CIDRList{mustCIDR(t, "10.99.1.1/24")},
+			MTU:       1280,
+		}
+		if err := plug.Provision(contract.ProvisionContext{Context: context.Background(), Logger: logger}, cfg); err != nil {
+			t.Fatalf("Provision: %v", err)
+		}
+		plug.BindNetworkHost(hostA)
+		if err := plug.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = plug.Stop(context.Background()) }()
+
+		logs := logBuf.String()
+		if !strings.Contains(logs, `"level":"WARN"`) || !strings.Contains(logs, "1192") || !strings.Contains(logs, "1232") {
+			t.Fatalf("expected MTU fragmentation WARN mentioning 1192 and 1232, got:\n%s", logs)
+		}
+	})
+
+	t.Run("no_warning_when_mtu_at_or_below_1192", func(t *testing.T) {
+		peerA := model.PeerIdentity{NodeID: "n_nowarn_a", DisplayName: "NoWarnA"}
+		peerB := model.PeerIdentity{NodeID: "n_nowarn_b", DisplayName: "NoWarnB"}
+		hostA, _, cleanup := setupTUNMuxPair(t, peerA, peerB)
+		defer cleanup()
+
+		var logBuf tunSyncBuf
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+		mem := tun.NewMemoryTUNDevice("noWarnTun", 1192)
+		plug := tun.NewWithDeviceFactory(func(opts tun.DeviceOptions) (tun.TUNDevice, error) { return mem, nil })
+		cfg := &tun.Config{
+			ServiceID: "tun.nowarn",
+			Addresses: schema.CIDRList{mustCIDR(t, "10.99.2.1/24")},
+			MTU:       1192,
+		}
+		if err := plug.Provision(contract.ProvisionContext{Context: context.Background(), Logger: logger}, cfg); err != nil {
+			t.Fatalf("Provision: %v", err)
+		}
+		plug.BindNetworkHost(hostA)
+		if err := plug.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = plug.Stop(context.Background()) }()
+
+		logs := logBuf.String()
+		if strings.Contains(logs, `"level":"WARN"`) {
+			t.Fatalf("did not expect MTU fragmentation WARN for MTU=1192, got:\n%s", logs)
+		}
+	})
 }

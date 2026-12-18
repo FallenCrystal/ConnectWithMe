@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/netip"
 	"os/exec"
 	"strconv"
@@ -157,7 +158,7 @@ func OpenSystemTUN(opts DeviceOptions) (TUNDevice, error) {
 	}
 
 	if opts.AutoSetup {
-		if err := setupWindowsInterface(ifName, opts.MTU, opts.LocalCIDRs, opts.Routes); err != nil {
+		if err := setupWindowsInterface(ifName, opts.MTU, opts.LocalCIDRs, opts.Routes, opts.Logger); err != nil {
 			_ = dev.Close()
 			return nil, fmt.Errorf("configure windows wintun %s: %w", ifName, err)
 		}
@@ -277,49 +278,192 @@ func (d *windowsTUN) Close() error {
 	return nil
 }
 
-func setupWindowsInterface(ifName string, mtu int, localCIDRs, routes []netip.Prefix) error {
-	// Set MTU for IPv4/IPv6 subinterfaces.
-	_ = exec.Command("netsh", "interface", "ipv4", "set", "subinterface", ifName, "mtu="+strconv.Itoa(mtu), "store=active").Run()
-	_ = exec.Command("netsh", "interface", "ipv6", "set", "subinterface", ifName, "mtu="+strconv.Itoa(mtu), "store=active").Run()
+func defaultNetshRunner(args ...string) ([]byte, error) {
+	return exec.Command("netsh", args...).CombinedOutput()
+}
 
+func setupWindowsInterface(ifName string, mtu int, localCIDRs, routes []netip.Prefix, logger *slog.Logger) error {
+	return setupWindowsInterfaceWithRunner(ifName, mtu, localCIDRs, routes, logger, defaultNetshRunner)
+}
+
+func setupWindowsInterfaceWithRunner(
+	ifName string,
+	mtu int,
+	localCIDRs, routes []netip.Prefix,
+	logger *slog.Logger,
+	run func(args ...string) ([]byte, error),
+) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	var hasV4, hasV6 bool
+	localSubnets := make(map[netip.Prefix]bool, len(localCIDRs))
+	localPrefixes := make([]netip.Prefix, 0, len(localCIDRs))
+	for _, cidr := range localCIDRs {
+		norm, ok := normalizeWindowsPrefix(cidr)
+		if !ok {
+			continue
+		}
+		if norm.Addr().Is4() {
+			hasV4 = true
+		} else {
+			hasV6 = true
+		}
+		masked := norm.Masked()
+		if !localSubnets[masked] {
+			localSubnets[masked] = true
+			localPrefixes = append(localPrefixes, masked)
+		}
+	}
+	for _, route := range routes {
+		norm, ok := normalizeWindowsPrefix(route)
+		if !ok {
+			continue
+		}
+		if norm.Addr().Is4() {
+			hasV4 = true
+		} else {
+			hasV6 = true
+		}
+	}
+
+	// 1. Configure static IPv4/IPv6 addresses first so protocol subinterfaces are active.
 	firstV4 := true
 	for _, cidr := range localCIDRs {
-		if !cidr.IsValid() {
+		norm, ok := normalizeWindowsPrefix(cidr)
+		if !ok {
 			continue
 		}
-		addr := cidr.Addr().Unmap()
+		addr := norm.Addr()
 		if addr.Is4() {
-			mask := ipv4MaskString(cidr.Bits())
-			var cmd *exec.Cmd
+			mask := ipv4MaskString(norm.Bits())
+			var args []string
 			if firstV4 {
-				cmd = exec.Command("netsh", "interface", "ipv4", "set", "address", "name="+ifName, "source=static", "address="+addr.String(), "mask="+mask, "store=active")
+				args = []string{"interface", "ipv4", "set", "address", "name=" + ifName, "source=static", "address=" + addr.String(), "mask=" + mask, "store=active"}
 				firstV4 = false
 			} else {
-				cmd = exec.Command("netsh", "interface", "ipv4", "add", "address", "name="+ifName, "address="+addr.String(), "mask="+mask, "store=active")
+				args = []string{"interface", "ipv4", "add", "address", "name=" + ifName, "address=" + addr.String(), "mask=" + mask, "store=active"}
 			}
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("netsh ipv4 address %s: %w (%s)", cidr, err, strings.TrimSpace(string(out)))
+			if out, err := run(args...); err != nil {
+				return fmt.Errorf("netsh ipv4 address %s: %w (%s)", norm, err, strings.TrimSpace(string(out)))
 			}
 		} else {
-			cmd := exec.Command("netsh", "interface", "ipv6", "add", "address", "interface="+ifName, "address="+cidr.String(), "store=active")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("netsh ipv6 address %s: %w (%s)", cidr, err, strings.TrimSpace(string(out)))
+			if out, err := run("interface", "ipv6", "add", "address", "interface="+ifName, "address="+norm.String(), "store=active"); err != nil {
+				return fmt.Errorf("netsh ipv6 address %s: %w (%s)", norm, err, strings.TrimSpace(string(out)))
 			}
 		}
 	}
 
-	for _, route := range routes {
-		if !route.IsValid() {
-			continue
-		}
-		masked := route.Masked()
-		if masked.Addr().Is4() {
-			_ = exec.Command("netsh", "interface", "ipv4", "add", "route", "prefix="+masked.String(), "interface="+ifName, "store=active").Run()
-		} else {
-			_ = exec.Command("netsh", "interface", "ipv6", "add", "route", "prefix="+masked.String(), "interface="+ifName, "store=active").Run()
+	var setupErrs []error
+
+	// 2. Configure MTU for each active address family and surface any netsh failure clearly.
+	setSubinterfaceMTU := func(family string) {
+		out, err := run("interface", family, "set", "subinterface", ifName, "mtu="+strconv.Itoa(mtu), "store=active")
+		if err != nil {
+			trimmed := strings.TrimSpace(string(out))
+			logger.Warn("service.tun windows netsh set subinterface MTU failed",
+				"interface", ifName,
+				"family", family,
+				"mtu", mtu,
+				"output", trimmed,
+				"err", err,
+			)
+			setupErrs = append(setupErrs, fmt.Errorf("netsh %s set subinterface %q mtu=%d: %w (%s)", family, ifName, mtu, err, trimmed))
 		}
 	}
-	return nil
+	if hasV4 {
+		setSubinterfaceMTU("ipv4")
+	}
+	if hasV6 {
+		setSubinterfaceMTU("ipv6")
+	}
+
+	// 3. Install peer/subnet routes (skipping exact on-link local subnets already added with interface addresses,
+	// falling back to "set route" if a route already exists, and surfacing persistent failures clearly).
+	seenRoutes := make(map[netip.Prefix]bool, len(routes))
+	for _, route := range routes {
+		norm, ok := normalizeWindowsPrefix(route)
+		if !ok {
+			continue
+		}
+		addr := norm.Addr()
+		masked := norm.Masked()
+		if seenRoutes[masked] || localSubnets[masked] {
+			continue
+		}
+		seenRoutes[masked] = true
+
+		family := "ipv6"
+		if addr.Is4() {
+			family = "ipv4"
+		}
+		addOut, addErr := run("interface", family, "add", "route", "prefix="+masked.String(), "interface="+ifName, "store=active")
+		if addErr == nil {
+			continue
+		}
+		// Fallback to "set route" in case a matching route already exists on the interface.
+		setOut, setErr := run("interface", family, "set", "route", "prefix="+masked.String(), "interface="+ifName, "store=active")
+		if setErr == nil {
+			continue
+		}
+		addTrim := strings.TrimSpace(string(addOut))
+		setTrim := strings.TrimSpace(string(setOut))
+		if prefixCoveredByLocalSubnets(masked, localPrefixes) {
+			logger.Warn("service.tun windows netsh route setup failed for prefix already covered by local subnet",
+				"interface", ifName,
+				"family", family,
+				"route", masked.String(),
+				"add_err", addErr,
+				"add_output", addTrim,
+				"set_err", setErr,
+				"set_output", setTrim,
+			)
+			continue
+		}
+		logger.Warn("service.tun windows netsh route setup failed",
+			"interface", ifName,
+			"family", family,
+			"route", masked.String(),
+			"add_err", addErr,
+			"add_output", addTrim,
+			"set_err", setErr,
+			"set_output", setTrim,
+		)
+		setupErrs = append(setupErrs, fmt.Errorf("netsh %s route %s: add failed (%w: %s); set failed (%w: %s)",
+			family, masked, addErr, addTrim, setErr, setTrim))
+	}
+
+	return errors.Join(setupErrs...)
+}
+
+func normalizeWindowsPrefix(p netip.Prefix) (netip.Prefix, bool) {
+	if !p.IsValid() {
+		return netip.Prefix{}, false
+	}
+	addr := p.Addr()
+	bits := p.Bits()
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+		bits -= 96
+		if bits < 0 {
+			bits = 0
+		}
+	}
+	norm := netip.PrefixFrom(addr, bits)
+	return norm, norm.IsValid()
+}
+
+func prefixCoveredByLocalSubnets(route netip.Prefix, localSubnets []netip.Prefix) bool {
+	for _, sub := range localSubnets {
+		if sub.Addr().Is4() != route.Addr().Is4() {
+			continue
+		}
+		if sub.Bits() <= route.Bits() && sub.Contains(route.Addr()) {
+			return true
+		}
+	}
+	return false
 }
 
 func ipv4MaskString(bits int) string {

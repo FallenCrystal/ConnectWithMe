@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,7 +17,10 @@ import (
 
 	"ConnectWithMe/core/contract"
 	"ConnectWithMe/core/model"
+	"ConnectWithMe/core/schema"
 )
+
+var _ contract.Reloadable = (*Plugin)(nil)
 
 const dialFailureBackoff = 250 * time.Millisecond
 
@@ -32,10 +36,11 @@ type StatsSnapshot struct {
 }
 
 type peerState struct {
-	nodeID model.NodeID
-	txCh   chan *model.Buffer
-	ctx    context.Context
-	cancel context.CancelFunc
+	nodeID       model.NodeID
+	txCh         chan *model.Buffer
+	reloadIdleCh chan struct{}
+	ctx          context.Context
+	cancel       context.CancelFunc
 
 	lastActive atomic.Int64
 
@@ -48,11 +53,12 @@ type peerState struct {
 func newPeerState(parent context.Context, nodeID model.NodeID) *peerState {
 	ctx, cancel := context.WithCancel(parent)
 	ps := &peerState{
-		nodeID: nodeID,
-		txCh:   make(chan *model.Buffer, peerTxQueueDepth),
-		ctx:    ctx,
-		cancel: cancel,
-		allChs: make(map[contract.Channel]struct{}),
+		nodeID:       nodeID,
+		txCh:         make(chan *model.Buffer, peerTxQueueDepth),
+		reloadIdleCh: make(chan struct{}, 1),
+		ctx:          ctx,
+		cancel:       cancel,
+		allChs:       make(map[contract.Channel]struct{}),
 	}
 	ps.touch()
 	return ps
@@ -134,6 +140,8 @@ func (ps *peerState) drainQueue() {
 
 // Plugin implements service.tun.
 type Plugin struct {
+	reloadMu sync.Mutex
+
 	mu          sync.Mutex
 	cfg         Config
 	wintunPath  string
@@ -151,6 +159,8 @@ type Plugin struct {
 	unpublish   func()
 	unsubCat    func()
 	unsubEvents func()
+
+	idleTimeoutNano atomic.Int64
 
 	peersMu    sync.Mutex
 	peers      map[model.NodeID]*peerState
@@ -204,7 +214,7 @@ func (p *Plugin) BindNetworkHost(h contract.NetworkHost) {
 	p.mu.Unlock()
 }
 
-func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+func parseAndValidateConfig(ctx contract.ProvisionContext, rawCfg any) (Config, string, error) {
 	var cfg Config
 	switch v := rawCfg.(type) {
 	case *Config:
@@ -216,16 +226,130 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	case Config:
 		cfg = v
 	default:
-		return fmt.Errorf("%s: unexpected config type %T", TypeTUN, rawCfg)
+		return Config{}, "", fmt.Errorf("%s: unexpected config type %T", TypeTUN, rawCfg)
 	}
 	cfg.applyDefaults()
 	if err := cfg.Validate(); err != nil {
-		return err
+		return Config{}, "", err
 	}
 
 	wintunPath := string(cfg.WintunDLL)
 	if wintunPath != "" && ctx.ResolvePath != nil {
 		wintunPath = ctx.ResolvePath(cfg.WintunDLL)
+	}
+	return cloneConfig(cfg), wintunPath, nil
+}
+
+func cloneConfig(cfg Config) Config {
+	out := cfg
+	out.Addresses = slices.Clone(cfg.Addresses)
+	if cfg.AutoSubnet != nil {
+		cp := *cfg.AutoSubnet
+		out.AutoSubnet = &cp
+	}
+	if cfg.AutoSetup != nil {
+		v := *cfg.AutoSetup
+		out.AutoSetup = &v
+	}
+	if len(cfg.Peers) > 0 {
+		out.Peers = make([]PeerRouteConfig, len(cfg.Peers))
+		for i, p := range cfg.Peers {
+			out.Peers[i] = PeerRouteConfig{
+				NodeID:       p.NodeID,
+				PeerName:     p.PeerName,
+				AllowedCIDRs: slices.Clone(p.AllowedCIDRs),
+			}
+		}
+	}
+	if cfg.Metadata != nil {
+		out.Metadata = make(map[string]any, len(cfg.Metadata))
+		for k, v := range cfg.Metadata {
+			out.Metadata[k] = v
+		}
+	}
+	return out
+}
+
+func buildServiceDescriptor(cfg Config, dev TUNDevice, localCIDRs []netip.Prefix) (model.ServiceDescriptor, []string) {
+	addrStrings := make([]string, 0, len(localCIDRs))
+	for _, c := range localCIDRs {
+		addrStrings = append(addrStrings, c.String())
+	}
+	meta := make(map[string]any, len(cfg.Metadata)+4)
+	for k, v := range cfg.Metadata {
+		meta[k] = v
+	}
+	meta["interface"] = dev.Name()
+	meta["mtu"] = dev.MTU()
+	meta["addresses"] = addrStrings
+
+	return model.ServiceDescriptor{
+		ServiceID:      cfg.ServiceID,
+		Kind:           cfg.Kind,
+		Delivery:       model.DeliveryUnreliableMessage,
+		AcceptedProtos: []string{model.ProtoRawDatagram},
+		Metadata:       meta,
+	}, addrStrings
+}
+
+func cidrListEqual(a, b schema.CIDRList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Prefix() != b[i].Prefix() {
+			return false
+		}
+	}
+	return true
+}
+
+func autoSubnetEqual(a, b *schema.CIDR) bool {
+	aValid := a != nil && a.IsValid()
+	bValid := b != nil && b.IsValid()
+	if aValid != bValid {
+		return false
+	}
+	if !aValid {
+		return true
+	}
+	return a.Prefix() == b.Prefix()
+}
+
+func structuralConfigDiff(oldCfg Config, oldWintun string, newCfg Config, newWintun string) string {
+	switch {
+	case oldCfg.InterfaceName != newCfg.InterfaceName:
+		return "interface_name"
+	case !cidrListEqual(oldCfg.Addresses, newCfg.Addresses):
+		return "addresses"
+	case !autoSubnetEqual(oldCfg.AutoSubnet, newCfg.AutoSubnet):
+		return "auto_subnet"
+	case oldCfg.MTU != newCfg.MTU:
+		return "mtu"
+	case oldCfg.autoSetupEnabled() != newCfg.autoSetupEnabled():
+		return "auto_setup"
+	case oldCfg.WintunDLL != newCfg.WintunDLL || oldWintun != newWintun:
+		return "wintun_dll"
+	case oldCfg.ServiceID != newCfg.ServiceID:
+		return "service_id"
+	case oldCfg.Kind != newCfg.Kind:
+		return "kind"
+	default:
+		return ""
+	}
+}
+
+func metadataEqual(a, b map[string]any) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, wintunPath, err := parseAndValidateConfig(ctx, rawCfg)
+	if err != nil {
+		return err
 	}
 
 	logger := ctx.Logger
@@ -238,7 +362,142 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	p.wintunPath = wintunPath
 	p.codecs = slices.Clone(ctx.Codecs)
 	p.logger = logger
+	p.idleTimeoutNano.Store(int64(cfg.ChannelIdleTimeout.AsDuration()))
 	p.mu.Unlock()
+	return nil
+}
+
+// Reload applies live configuration updates in place without tearing down the TUN interface
+// or dropping healthy peer channels. If structural device parameters change (interface_name,
+// addresses, auto_subnet, mtu, auto_setup, wintun_dll, service_id, kind), Reload returns
+// contract.ErrReloadRequiresRestart so the runtime cleanly restarts the service.
+func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+
+	newCfg, newWintunPath, err := parseAndValidateConfig(ctx, rawCfg)
+	if err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return fmt.Errorf("%s: instance stopped: %w", TypeTUN, contract.ErrReloadRequiresRestart)
+	}
+	if !p.started {
+		p.cfg = newCfg
+		p.wintunPath = newWintunPath
+		if len(ctx.Codecs) > 0 {
+			p.codecs = slices.Clone(ctx.Codecs)
+		}
+		if ctx.Logger != nil {
+			p.logger = ctx.Logger
+		}
+		p.idleTimeoutNano.Store(int64(newCfg.ChannelIdleTimeout.AsDuration()))
+		p.mu.Unlock()
+		return nil
+	}
+
+	if changedField := structuralConfigDiff(p.cfg, p.wintunPath, newCfg, newWintunPath); changedField != "" {
+		p.mu.Unlock()
+		return fmt.Errorf("%s: structural field %q changed: %w", TypeTUN, changedField, contract.ErrReloadRequiresRestart)
+	}
+
+	oldCfg := p.cfg
+	h := p.host
+	dev := p.dev
+	router := p.router
+	localCIDRs := slices.Clone(p.localCIDRs)
+	codecs := slices.Clone(p.codecs)
+	logger := p.logger
+	if ctx.Logger != nil {
+		logger = ctx.Logger
+	}
+	p.mu.Unlock()
+
+	// Republish updated service descriptor metadata BEFORE mutating state so any failure
+	// leaves prior state intact (contract.Reloadable atomicity guarantee).
+	metadataChanged := !metadataEqual(oldCfg.Metadata, newCfg.Metadata)
+	if metadataChanged && h != nil && dev != nil {
+		desc, _ := buildServiceDescriptor(newCfg, dev, localCIDRs)
+		newUnpub, pubErr := h.PublishService(desc, codecs, p.acceptChannel)
+		if pubErr != nil {
+			return fmt.Errorf("%s: republish TUN service metadata: %w", TypeTUN, pubErr)
+		}
+		p.mu.Lock()
+		if p.stopped {
+			p.mu.Unlock()
+			newUnpub()
+			return contract.ErrClosed
+		}
+		p.unpublish = newUnpub
+		p.mu.Unlock()
+	}
+
+	// Collect active session identities from NetworkHost to reconcile PeerName / auto_subnet rules.
+	var activePeers []model.PeerIdentity
+	if h != nil {
+		localNodeID := h.Local().NodeID
+		for _, s := range h.Sessions() {
+			if s.Peer.NodeID != "" && s.Peer.NodeID != localNodeID {
+				activePeers = append(activePeers, s.Peer)
+			}
+		}
+	}
+	if router != nil {
+		router.UpdateStaticPeers(newCfg.Peers, activePeers)
+	}
+
+	idleChanged := oldCfg.ChannelIdleTimeout != newCfg.ChannelIdleTimeout
+
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return contract.ErrClosed
+	}
+	p.cfg = cloneConfig(newCfg)
+	p.wintunPath = newWintunPath
+	p.logger = logger
+	p.idleTimeoutNano.Store(int64(newCfg.ChannelIdleTimeout.AsDuration()))
+	p.mu.Unlock()
+
+	// Reconcile active peer states: close channels for removed/revoked peers and notify remaining peers
+	// if channel_idle_timeout changed.
+	var revokedPeers []model.NodeID
+	p.peersMu.Lock()
+	for peerID, ps := range p.peers {
+		if router != nil && !router.PeerHasAllowedCIDRs(peerID) {
+			revokedPeers = append(revokedPeers, peerID)
+			continue
+		}
+		if idleChanged {
+			select {
+			case ps.reloadIdleCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+	p.peersMu.Unlock()
+
+	for _, peerID := range revokedPeers {
+		p.removePeerState(peerID, false)
+	}
+
+	if logger != nil {
+		ifName := ""
+		if dev != nil {
+			ifName = dev.Name()
+		}
+		logger.Info("service.tun reloaded in place",
+			"service_id", newCfg.ServiceID,
+			"interface", ifName,
+			"peers", len(newCfg.Peers),
+			"revoked_peers", len(revokedPeers),
+			"channel_idle_timeout", newCfg.ChannelIdleTimeout.AsDuration(),
+			"metadata_updated", metadataChanged,
+		)
+	}
 	return nil
 }
 
@@ -303,6 +562,7 @@ func (p *Plugin) Start(ctx context.Context) error {
 		Routes:     routes,
 		AutoSetup:  cfg.autoSetupEnabled(),
 		WintunDLL:  wintunPath,
+		Logger:     logger,
 	})
 	if err != nil {
 		return fmt.Errorf("%s: open TUN device: %w", TypeTUN, err)
@@ -310,26 +570,7 @@ func (p *Plugin) Start(ctx context.Context) error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 
-	addrStrings := make([]string, 0, len(localCIDRs))
-	for _, c := range localCIDRs {
-		addrStrings = append(addrStrings, c.String())
-	}
-
-	meta := make(map[string]any, len(cfg.Metadata)+4)
-	for k, v := range cfg.Metadata {
-		meta[k] = v
-	}
-	meta["interface"] = dev.Name()
-	meta["mtu"] = dev.MTU()
-	meta["addresses"] = addrStrings
-
-	desc := model.ServiceDescriptor{
-		ServiceID:      cfg.ServiceID,
-		Kind:           cfg.Kind,
-		Delivery:       model.DeliveryUnreliableMessage,
-		AcceptedProtos: []string{model.ProtoRawDatagram},
-		Metadata:       meta,
-	}
+	desc, addrStrings := buildServiceDescriptor(cfg, dev, localCIDRs)
 
 	p.mu.Lock()
 	if p.stopped {
@@ -343,6 +584,7 @@ func (p *Plugin) Start(ctx context.Context) error {
 	p.router = router
 	p.runCtx = runCtx
 	p.cancel = cancel
+	p.idleTimeoutNano.Store(int64(cfg.ChannelIdleTimeout.AsDuration()))
 	p.started = true
 	p.mu.Unlock()
 
@@ -410,6 +652,17 @@ func (p *Plugin) Start(ctx context.Context) error {
 		logger.Info("service.tun started",
 			"service_id", cfg.ServiceID, "interface", dev.Name(),
 			"mtu", dev.MTU(), "addresses", addrStrings)
+		if dev.MTU() > defaultSingleFragmentUDPMTU {
+			logger.Warn("service.tun MTU exceeds single-fragment UDP DATAGRAM payload limit (1192 bytes); "+
+				"default transport.udp max_datagram_bytes=1232 fragments DATAGRAM frames above 1192 bytes into 2 pieces; "+
+				"consider mtu <= 1192 for IPv4-only UDP or higher max_datagram_bytes where path MTU allows",
+				"service_id", cfg.ServiceID,
+				"interface", dev.Name(),
+				"mtu", dev.MTU(),
+				"udp_single_fragment_mtu", defaultSingleFragmentUDPMTU,
+				"default_udp_max_datagram_bytes", defaultUDPMaxDatagramBytes,
+			)
+		}
 	}
 
 	go p.tunReadLoop(runCtx, dev)
@@ -671,20 +924,34 @@ func (p *Plugin) runPeerTxLoop(ps *peerState) {
 	}()
 
 	p.mu.Lock()
-	cfg := p.cfg
+	svcID := p.cfg.ServiceID
 	h := p.host
 	codecs := slices.Clone(p.codecs)
 	logger := p.logger
 	p.mu.Unlock()
 
-	idleTimeout := cfg.ChannelIdleTimeout.AsDuration()
+	idleTimeout := time.Duration(p.idleTimeoutNano.Load())
 	var timer *time.Timer
 	var timerCh <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerCh = nil
+		}
+	}
 	if idleTimeout > 0 {
 		timer = time.NewTimer(idleTimeout)
 		timerCh = timer.C
-		defer timer.Stop()
 	}
+	defer func() {
+		stopTimer()
+	}()
 
 	var nextDialAfter time.Time
 
@@ -693,7 +960,24 @@ func (p *Plugin) runPeerTxLoop(ps *peerState) {
 		case <-ps.ctx.Done():
 			ps.closeAllChannels(false)
 			return
+		case <-ps.reloadIdleCh:
+			idleTimeout = time.Duration(p.idleTimeoutNano.Load())
+			stopTimer()
+			if idleTimeout > 0 {
+				elapsed := time.Since(ps.lastActiveTime())
+				if elapsed >= idleTimeout {
+					ps.closeAllChannels(true)
+					return
+				}
+				timer = time.NewTimer(idleTimeout - elapsed)
+				timerCh = timer.C
+			}
 		case <-timerCh:
+			idleTimeout = time.Duration(p.idleTimeoutNano.Load())
+			if idleTimeout <= 0 {
+				stopTimer()
+				continue
+			}
 			elapsed := time.Since(ps.lastActiveTime())
 			if elapsed >= idleTimeout {
 				ps.closeAllChannels(true)
@@ -712,7 +996,7 @@ func (p *Plugin) runPeerTxLoop(ps *peerState) {
 					continue
 				}
 				opened, err := h.OpenServiceChannel(ps.ctx, contract.OpenServiceRequest{
-					ServiceID:      cfg.ServiceID,
+					ServiceID:      svcID,
 					PreferredOwner: ps.nodeID,
 					Codecs:         codecs,
 				})
@@ -721,7 +1005,7 @@ func (p *Plugin) runPeerTxLoop(ps *peerState) {
 					nextDialAfter = time.Now().Add(dialFailureBackoff)
 					if ps.ctx.Err() == nil && logger != nil {
 						logger.Debug("service.tun OpenServiceChannel failed",
-							"service_id", cfg.ServiceID, "peer", ps.nodeID, "err", err)
+							"service_id", svcID, "peer", ps.nodeID, "err", err)
 					}
 					continue
 				}
@@ -757,7 +1041,7 @@ func (p *Plugin) runPeerTxLoop(ps *peerState) {
 					p.droppedMTU.Add(1)
 					if ps.ctx.Err() == nil && logger != nil {
 						logger.Debug("service.tun dropped outbound packet exceeding carrier frame limit",
-							"service_id", cfg.ServiceID, "peer", ps.nodeID, "err", err)
+							"service_id", svcID, "peer", ps.nodeID, "err", err)
 					}
 					continue
 				}
@@ -765,7 +1049,7 @@ func (p *Plugin) runPeerTxLoop(ps *peerState) {
 				_ = ch.Close()
 				if ps.ctx.Err() == nil && logger != nil {
 					logger.Debug("service.tun SendEnvelope failed",
-						"service_id", cfg.ServiceID, "peer", ps.nodeID, "err", err)
+						"service_id", svcID, "peer", ps.nodeID, "err", err)
 				}
 				continue
 			}

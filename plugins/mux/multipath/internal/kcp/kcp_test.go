@@ -895,7 +895,8 @@ func TestZeroWindowProbingAndRecovery(t *testing.T) {
 }
 
 func TestCongestionControlRenoAIMD(t *testing.T) {
-	// Verify nc == 0 strictly enforces cwnd slow-start + AIMD growth, whereas nc == 1 bypasses cwnd.
+	// Verify nc == 0 strictly enforces cwnd slow-start up to IKCP_THRESH_INIT (32) followed by
+	// linear AIMD congestion avoidance, whereas nc == 1 bypasses cwnd.
 	linkNC0 := newSimLink(404, 10, 0, 0, 0, false)
 	a0, b0 := newTestPair(linkNC0, 100)
 	a0.SetMtu(1201)
@@ -905,10 +906,14 @@ func TestCongestionControlRenoAIMD(t *testing.T) {
 	a0.WndSize(128, 128)
 	b0.WndSize(128, 128)
 
-	for i := 0; i < 64; i++ {
+	if a0.ssthresh != IKCP_THRESH_INIT || IKCP_THRESH_INIT != 16 || IKCP_THRESH_MIN != 2 {
+		t.Fatalf("unexpected thresholds: ssthresh=%d init=%d min=%d", a0.ssthresh, IKCP_THRESH_INIT, IKCP_THRESH_MIN)
+	}
+
+	for i := 0; i < 200; i++ {
 		a0.Send(make([]byte, 1000))
 	}
-	// First flush with cwnd == 1 MUST emit only 1 segment (NOT 64!).
+	// First flush with cwnd == 1 MUST emit only 1 segment (NOT 128!).
 	a0.Flush(false)
 	if len(a0.snd_buf) != 1 {
 		t.Fatalf("nc=0 initial flight = %d, want 1 (congestion control must be active!)", len(a0.snd_buf))
@@ -923,11 +928,14 @@ func TestCongestionControlRenoAIMD(t *testing.T) {
 		t.Fatalf("after 1st ACK slow-start cwnd=%d, want 2", a0.cwnd)
 	}
 
-	// Continue running and verify cwnd grows gradually via AIMD (never jumping directly to 128).
+	// Continue running and verify:
+	// 1. Slow-start ramps smoothly (at most doubling per RTT) up to IKCP_THRESH_INIT (32), never jumping to 128.
+	// 2. Once cwnd >= ssthresh, congestion avoidance grows linearly via AIMD (<= 2 per step).
 	prevCwnd := a0.cwnd
+	sawSlowStartReachedThresh := false
 	sawAIMDGrowth := false
 	scratch := make([]byte, 2048)
-	for step := 0; step < 300 && a0.WaitSnd() > 0; step++ {
+	for step := 0; step < 400 && a0.WaitSnd() > 0; step++ {
 		linkNC0.nowMs += 10
 		a0.Update()
 		b0.Update()
@@ -936,17 +944,34 @@ func TestCongestionControlRenoAIMD(t *testing.T) {
 		for b0.Recv(scratch) >= 0 {
 		}
 		if a0.cwnd > prevCwnd {
-			if a0.cwnd-prevCwnd > 8 {
-				t.Fatalf("cwnd jumped abruptly from %d to %d (AIMD violated)", prevCwnd, a0.cwnd)
-			}
-			if a0.cwnd >= 6 {
-				sawAIMDGrowth = true
+			if prevCwnd < a0.ssthresh {
+				// During slow-start, cwnd can at most double in a single RTT step (plus 1 if crossing ssthresh).
+				maxSlowStartStep := prevCwnd*2 + 1
+				if a0.cwnd > maxSlowStartStep {
+					t.Fatalf("slow-start cwnd jumped abruptly from %d to %d (max expected %d)", prevCwnd, a0.cwnd, maxSlowStartStep)
+				}
+				if a0.cwnd >= a0.ssthresh {
+					sawSlowStartReachedThresh = true
+				}
+			} else {
+				// Above ssthresh, KCP Reno/AIMD congestion avoidance adds (mss*mss)/incr + mss/16 per ACK,
+				// bounding single-RTT growth to 1 + ceil(prevCwnd/16) + 1 (fractional carry), strictly sub-doubling.
+				maxAIMDStep := uint32(2) + (prevCwnd+15)/16
+				if a0.cwnd-prevCwnd > maxAIMDStep {
+					t.Fatalf("AIMD cwnd jumped abruptly from %d to %d above ssthresh=%d (max expected delta %d)", prevCwnd, a0.cwnd, a0.ssthresh, maxAIMDStep)
+				}
+				if a0.cwnd >= a0.ssthresh+4 {
+					sawAIMDGrowth = true
+				}
 			}
 			prevCwnd = a0.cwnd
 		}
 	}
+	if !sawSlowStartReachedThresh {
+		t.Fatalf("expected slow-start to reach ssthresh=%d, ended at cwnd=%d", a0.ssthresh, a0.cwnd)
+	}
 	if !sawAIMDGrowth {
-		t.Fatalf("expected AIMD cwnd growth >= 6, ended at cwnd=%d", a0.cwnd)
+		t.Fatalf("expected linear AIMD cwnd growth >= %d, ended at cwnd=%d", a0.ssthresh+3, a0.cwnd)
 	}
 
 	// Contrast with nc=1: first flush immediately fills up to min(snd_wnd, rmt_wnd)=32.

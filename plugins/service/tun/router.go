@@ -140,6 +140,7 @@ type routeTable struct {
 	staticByNode map[model.NodeID][]netip.Prefix
 	staticByName map[string][]netip.Prefix
 	dynByNode    map[model.NodeID][]netip.Prefix
+	knownPeers   map[model.NodeID]model.PeerIdentity
 	routes       []routeEntry
 }
 
@@ -151,12 +152,21 @@ func newRouteTable(localCIDRs []netip.Prefix, autoSubnet netip.Prefix, peers []P
 		staticByNode: make(map[model.NodeID][]netip.Prefix),
 		staticByName: make(map[string][]netip.Prefix),
 		dynByNode:    make(map[model.NodeID][]netip.Prefix),
+		knownPeers:   make(map[model.NodeID]model.PeerIdentity),
 	}
 	for _, p := range localCIDRs {
 		if p.IsValid() {
 			rt.localAddrs[p.Addr()] = true
 		}
 	}
+	rt.loadStaticPeersLocked(peers)
+	rt.rebuildLocked()
+	return rt
+}
+
+func (rt *routeTable) loadStaticPeersLocked(peers []PeerRouteConfig) {
+	rt.staticByNode = make(map[model.NodeID][]netip.Prefix)
+	rt.staticByName = make(map[string][]netip.Prefix)
 	for _, peer := range peers {
 		prefixes := make([]netip.Prefix, 0, len(peer.AllowedCIDRs))
 		for _, c := range peer.AllowedCIDRs {
@@ -170,8 +180,55 @@ func newRouteTable(localCIDRs []netip.Prefix, autoSubnet netip.Prefix, peers []P
 			rt.staticByName[name] = append(rt.staticByName[name], prefixes...)
 		}
 	}
+}
+
+// UpdateStaticPeers atomically replaces static peer route mappings and reconciles
+// dynamic PeerName/auto_subnet bindings for known and active peers in place.
+func (rt *routeTable) UpdateStaticPeers(peers []PeerRouteConfig, activePeers []model.PeerIdentity) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+
+	rt.loadStaticPeersLocked(peers)
+
+	identByNode := make(map[model.NodeID]model.PeerIdentity, len(rt.knownPeers)+len(activePeers))
+	for id, ident := range rt.knownPeers {
+		identByNode[id] = ident
+	}
+	for _, ident := range activePeers {
+		if ident.NodeID == "" {
+			continue
+		}
+		if prev, ok := identByNode[ident.NodeID]; ok && ident.DisplayName == "" && prev.DisplayName != "" {
+			ident.DisplayName = prev.DisplayName
+		}
+		identByNode[ident.NodeID] = ident
+	}
+
+	rt.dynByNode = make(map[model.NodeID][]netip.Prefix)
+	for nodeID, ident := range identByNode {
+		if len(rt.staticByNode[nodeID]) > 0 {
+			continue
+		}
+		if name := strings.TrimSpace(ident.DisplayName); name != "" {
+			if cidrs, ok := rt.staticByName[name]; ok && len(cidrs) > 0 {
+				rt.dynByNode[nodeID] = slices.Clone(cidrs)
+				continue
+			}
+		}
+		if rt.hasAutoSub {
+			ip, err := DeriveDeterministicIP(rt.autoSubnet, nodeID)
+			if err == nil && !rt.localAddrs[ip] {
+				hostBits := 32
+				if ip.Is6() {
+					hostBits = 128
+				}
+				rt.dynByNode[nodeID] = []netip.Prefix{netip.PrefixFrom(ip, hostBits)}
+			}
+		}
+	}
+
+	rt.knownPeers = identByNode
 	rt.rebuildLocked()
-	return rt
 }
 
 // RegisterPeer resolves PeerName static rules or deterministic auto_subnet IP for peer.
@@ -182,6 +239,11 @@ func (rt *routeTable) RegisterPeer(peer model.PeerIdentity) []netip.Prefix {
 	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+
+	if prev, ok := rt.knownPeers[peer.NodeID]; ok && peer.DisplayName == "" && prev.DisplayName != "" {
+		peer.DisplayName = prev.DisplayName
+	}
+	rt.knownPeers[peer.NodeID] = peer
 
 	// 1. Explicit static NodeID rules always take priority.
 	if cidrs, ok := rt.staticByNode[peer.NodeID]; ok && len(cidrs) > 0 {
@@ -221,6 +283,7 @@ func (rt *routeTable) RegisterPeer(peer model.PeerIdentity) []netip.Prefix {
 // UnregisterDynamicPeer removes dynamically derived routes for peer (preserving explicit static NodeID rules).
 func (rt *routeTable) UnregisterDynamicPeer(nodeID model.NodeID) {
 	rt.mu.Lock()
+	delete(rt.knownPeers, nodeID)
 	if _, ok := rt.dynByNode[nodeID]; ok {
 		delete(rt.dynByNode, nodeID)
 		rt.rebuildLocked()

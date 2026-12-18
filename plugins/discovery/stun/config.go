@@ -28,29 +28,33 @@ const (
 
 // Config configures discovery.stun.
 type Config struct {
-	Socket           string               `json:"socket" jsonschema:"required,minLength=1,description=订阅的共享数据报套接字 ID（packet_sockets[].id）"`
-	Servers          []string             `json:"servers" jsonschema:"required,minItems=1,description=STUN 服务器 host:port 列表（按顺序故障转移）"`
-	RefreshInterval  schema.Duration      `json:"refresh_interval,omitempty" jsonschema:"default=30s,description=定期重新探测外部反射地址的刷新间隔"`
-	RequestTimeout   schema.Duration      `json:"request_timeout,omitempty" jsonschema:"default=3s,description=单次 STUN Binding Request 响应超时时间"`
-	MaxRetries       int                  `json:"max_retries,omitempty" jsonschema:"default=2,minimum=0,maximum=10,description=单个 STUN 服务器超时后的最大重试次数"`
-	Priority         int                  `json:"priority,omitempty" jsonschema:"default=60,description=发布的 UDP 反射候选优先级"`
-	CostWeight       int                  `json:"cost_weight,omitempty" jsonschema:"default=100,minimum=0,description=发布的反射候选代价权重（0 表示使用默认 100）"`
-	PublishTransport string               `json:"publish_transport,omitempty" jsonschema:"default=transport.udp,minLength=1,description=发布候选所使用的 HandlerType（默认 transport.udp）"`
-	Scope            model.CandidateScope `json:"scope,omitempty" jsonschema:"enum=network,enum=host_only,enum=direct_peers,default=network,description=候选发布范围（默认 network）"`
-	TTLMs            int64                `json:"ttl_ms,omitempty" jsonschema:"minimum=0,description=候选有效毫秒数（0 表示随会话存活）"`
-	Tags             []string             `json:"tags,omitempty" jsonschema:"description=附加到发布候选的额外标签列表"`
+	Socket             string               `json:"socket" jsonschema:"required,minLength=1,description=订阅的共享数据报套接字 ID（packet_sockets[].id）"`
+	Servers            []string             `json:"servers" jsonschema:"required,minItems=1,description=STUN 服务器 host:port 列表（按顺序故障转移）"`
+	RefreshInterval    schema.Duration      `json:"refresh_interval,omitempty" jsonschema:"default=30s,description=定期重新探测外部反射地址的刷新间隔"`
+	RequestTimeout     schema.Duration      `json:"request_timeout,omitempty" jsonschema:"default=3s,description=单次 STUN Binding Request 响应超时时间"`
+	MaxRetries         int                  `json:"max_retries,omitempty" jsonschema:"default=2,minimum=0,maximum=10,description=单个 STUN 服务器超时后的最大重试次数"`
+	Priority           int                  `json:"priority,omitempty" jsonschema:"default=60,description=发布的 UDP 反射候选优先级"`
+	CostWeight         int                  `json:"cost_weight,omitempty" jsonschema:"default=100,minimum=0,description=发布的反射候选代价权重（0 表示使用默认 100）"`
+	PublishTransport   string               `json:"publish_transport,omitempty" jsonschema:"default=transport.udp,minLength=1,description=发布候选所使用的 HandlerType（默认 transport.udp）"`
+	Scope              model.CandidateScope `json:"scope,omitempty" jsonschema:"enum=network,enum=host_only,enum=direct_peers,default=network,description=候选发布范围（默认 network）"`
+	TTLMs              int64                `json:"ttl_ms,omitempty" jsonschema:"minimum=0,description=候选有效毫秒数（0 表示随会话存活）"`
+	Tags               []string             `json:"tags,omitempty" jsonschema:"description=附加到发布候选的额外标签列表"`
+	DetectNATType      bool                 `json:"detect_nat_type,omitempty" jsonschema:"default=true,description=配置至少 2 个不同 STUN 服务器时，通过对比不同服务器的映射结果探测 NAT 映射行为（nat:eim / nat:edm / nat:unknown）"`
+	PublishOnSymmetric bool                 `json:"publish_on_symmetric,omitempty" jsonschema:"default=true,description=检测到对称 NAT（nat:edm）时是否仍发布 STUN 反射候选（设为 false 则跳过并撤回不可用候选）"`
 }
 
 // DefaultConfig returns Config populated with authoritative defaults.
 func DefaultConfig() *Config {
 	return &Config{
-		RefreshInterval:  schema.Duration(defaultRefreshInterval),
-		RequestTimeout:   schema.Duration(defaultRequestTimeout),
-		MaxRetries:       defaultMaxRetries,
-		Priority:         defaultPriority,
-		CostWeight:       defaultCostWeight,
-		PublishTransport: defaultPublishTransport,
-		Scope:            model.ScopeNetwork,
+		RefreshInterval:    schema.Duration(defaultRefreshInterval),
+		RequestTimeout:     schema.Duration(defaultRequestTimeout),
+		MaxRetries:         defaultMaxRetries,
+		Priority:           defaultPriority,
+		CostWeight:         defaultCostWeight,
+		PublishTransport:   defaultPublishTransport,
+		Scope:              model.ScopeNetwork,
+		DetectNATType:      true,
+		PublishOnSymmetric: true,
 	}
 }
 

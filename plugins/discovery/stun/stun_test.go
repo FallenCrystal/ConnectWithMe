@@ -281,7 +281,9 @@ func TestSTUNSchemaDefaultsAndValidation(t *testing.T) {
 		def.Priority != 60 ||
 		def.CostWeight != 100 ||
 		def.PublishTransport != "transport.udp" ||
-		def.Scope != model.ScopeNetwork {
+		def.Scope != model.ScopeNetwork ||
+		!def.DetectNATType ||
+		!def.PublishOnSymmetric {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 
@@ -1042,5 +1044,369 @@ func TestSTUNPeriodicRefreshCustomPublishTransportAndMalformedPackets(t *testing
 		}
 		cs := host.snapshotPublished()
 		return len(cs) == 1 && cs[0].ID != oldID
+	})
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func newTestSTUNSharedSocket(t *testing.T, id string) contract.SharedPacketSocket {
+	t.Helper()
+	ob := direct.New()
+	rawSock, err := ob.ListenPacket(context.Background(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	shared, err := runtime.NewSharedPacketSocket(id, rawSock)
+	if err != nil {
+		_ = rawSock.Close()
+		t.Fatalf("NewSharedPacketSocket: %v", err)
+	}
+	t.Cleanup(func() { _ = shared.Close() })
+	return shared
+}
+
+func TestSTUNMultiServerNATDetectionAndSymmetricPolicy(t *testing.T) {
+	t.Run("cone_nat_eim_tags_and_no_mutation", func(t *testing.T) {
+		srv1 := startTestSTUNServer(t, true)
+		srv2 := startTestSTUNServer(t, true)
+		sameMapped := netip.MustParseAddrPort("203.0.113.10:45000")
+		srv1.SetOverride(&sameMapped)
+		srv2.SetOverride(&sameMapped)
+
+		shared := newTestSTUNSharedSocket(t, "udp_eim")
+		host := newStubSTUNHost("n_eim_node")
+		defer host.bus.Close()
+		host.sockets["udp_eim"] = shared
+
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		userTags := []string{"custom-tag"}
+		cfg := stun.DefaultConfig()
+		cfg.Socket = "udp_eim"
+		cfg.Servers = []string{srv1.Addr(), srv2.Addr()}
+		cfg.RefreshInterval = schema.Duration(10 * time.Second)
+		cfg.RequestTimeout = schema.Duration(300 * time.Millisecond)
+		cfg.Tags = userTags
+
+		p := stun.New()
+		if err := p.Provision(contract.ProvisionContext{InstanceID: "stun_eim", Logger: logger}, cfg); err != nil {
+			t.Fatalf("Provision: %v", err)
+		}
+		p.BindNetworkHost(host)
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = p.Stop(context.Background()) }()
+
+		waitForCondition(t, 3*time.Second, "EIM candidate publish", func() bool {
+			return len(host.snapshotPublished()) == 1
+		})
+
+		cands := host.snapshotPublished()
+		c := cands[0]
+		for _, wantTag := range []string{"stun", "reflexive", "socket:udp_eim", "nat:eim", "custom-tag"} {
+			if !slices.Contains(c.Tags, wantTag) {
+				t.Fatalf("missing expected tag %q in %v", wantTag, c.Tags)
+			}
+		}
+		if slices.Contains(c.Tags, "nat:edm") || slices.Contains(c.Tags, "nat:unknown") {
+			t.Fatalf("unexpected conflicting NAT tag in %v", c.Tags)
+		}
+		if got := p.LastNATMappingType(); got != stun.NATMappingEIM {
+			t.Fatalf("LastNATMappingType = %q, want %q", got, stun.NATMappingEIM)
+		}
+		// Ensure user-configured Tags slice was NOT mutated.
+		if !slices.Equal(userTags, []string{"custom-tag"}) || !slices.Equal(cfg.Tags, []string{"custom-tag"}) {
+			t.Fatalf("user Tags slice mutated: userTags=%v cfg.Tags=%v", userTags, cfg.Tags)
+		}
+		if logs := logBuf.String(); !bytes.Contains([]byte(logs), []byte(`"nat_type":"eim"`)) {
+			t.Fatalf("expected NAT type log containing nat_type=eim, got:\n%s", logs)
+		}
+	})
+
+	t.Run("symmetric_nat_edm_publish_on_symmetric_true", func(t *testing.T) {
+		srv1 := startTestSTUNServer(t, true)
+		srv2 := startTestSTUNServer(t, true)
+		mapped1 := netip.MustParseAddrPort("203.0.113.10:45001")
+		mapped2 := netip.MustParseAddrPort("203.0.113.10:45002")
+		srv1.SetOverride(&mapped1)
+		srv2.SetOverride(&mapped2)
+
+		shared := newTestSTUNSharedSocket(t, "udp_edm_pub")
+		host := newStubSTUNHost("n_edm_pub_node")
+		defer host.bus.Close()
+		host.sockets["udp_edm_pub"] = shared
+
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		cfg := stun.DefaultConfig()
+		cfg.Socket = "udp_edm_pub"
+		cfg.Servers = []string{srv1.Addr(), srv2.Addr()}
+		cfg.RefreshInterval = schema.Duration(10 * time.Second)
+		cfg.RequestTimeout = schema.Duration(300 * time.Millisecond)
+		// PublishOnSymmetric defaults to true.
+
+		p := stun.New()
+		if err := p.Provision(contract.ProvisionContext{InstanceID: "stun_edm_pub", Logger: logger}, cfg); err != nil {
+			t.Fatalf("Provision: %v", err)
+		}
+		p.BindNetworkHost(host)
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = p.Stop(context.Background()) }()
+
+		waitForCondition(t, 3*time.Second, "EDM candidate publish with publish_on_symmetric=true", func() bool {
+			return len(host.snapshotPublished()) == 1
+		})
+
+		c := host.snapshotPublished()[0]
+		if !slices.Contains(c.Tags, "nat:edm") {
+			t.Fatalf("expected nat:edm tag in %v", c.Tags)
+		}
+		if p.LastNATMappingType() != stun.NATMappingEDM {
+			t.Fatalf("LastNATMappingType = %q, want %q", p.LastNATMappingType(), stun.NATMappingEDM)
+		}
+		if logs := logBuf.String(); !bytes.Contains([]byte(logs), []byte(`"nat_type":"edm"`)) {
+			t.Fatalf("expected NAT type warning log containing nat_type=edm, got:\n%s", logs)
+		}
+	})
+
+	t.Run("symmetric_nat_edm_publish_on_symmetric_false_skips_and_withdraws", func(t *testing.T) {
+		srv1 := startTestSTUNServer(t, true)
+		srv2 := startTestSTUNServer(t, true)
+		mapped1 := netip.MustParseAddrPort("203.0.113.20:46001")
+		mapped2 := netip.MustParseAddrPort("203.0.113.20:46002")
+		srv1.SetOverride(&mapped1)
+		srv2.SetOverride(&mapped2)
+
+		shared := newTestSTUNSharedSocket(t, "udp_edm_skip")
+		host := newStubSTUNHost("n_edm_skip_node")
+		defer host.bus.Close()
+		host.sockets["udp_edm_skip"] = shared
+
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		cfg := stun.DefaultConfig()
+		cfg.Socket = "udp_edm_skip"
+		cfg.Servers = []string{srv1.Addr(), srv2.Addr()}
+		cfg.RefreshInterval = schema.Duration(10 * time.Second)
+		cfg.RequestTimeout = schema.Duration(300 * time.Millisecond)
+		cfg.PublishOnSymmetric = false
+
+		p := stun.New()
+		if err := p.Provision(contract.ProvisionContext{InstanceID: "stun_edm_skip", Logger: logger}, cfg); err != nil {
+			t.Fatalf("Provision: %v", err)
+		}
+		p.BindNetworkHost(host)
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = p.Stop(context.Background()) }()
+
+		// Wait for initial probe to observe mapped1 and detect EDM.
+		waitForCondition(t, 3*time.Second, "initial EDM detection", func() bool {
+			ap, ok := p.LastMappedAddr()
+			return ok && ap == mapped1 && p.LastNATMappingType() == stun.NATMappingEDM
+		})
+		if cands := host.snapshotPublished(); len(cands) != 0 {
+			t.Fatalf("expected 0 published candidates when symmetric NAT & publish_on_symmetric=false, got %+v", cands)
+		}
+
+		// Transition to EIM -> candidate MUST now be published with nat:eim!
+		srv2.SetOverride(&mapped1)
+		if _, err := p.RefreshNow(context.Background()); err != nil {
+			t.Fatalf("RefreshNow EIM transition: %v", err)
+		}
+		cands := host.snapshotPublished()
+		if len(cands) != 1 || !slices.Contains(cands[0].Tags, "nat:eim") {
+			t.Fatalf("expected 1 nat:eim candidate after transition to EIM, got %+v", cands)
+		}
+		eimID := cands[0].ID
+
+		// Transition back to EDM -> previously published candidate MUST be withdrawn!
+		mapped3 := netip.MustParseAddrPort("203.0.113.20:46009")
+		srv2.SetOverride(&mapped3)
+		if _, err := p.RefreshNow(context.Background()); err != nil {
+			t.Fatalf("RefreshNow EDM withdrawal: %v", err)
+		}
+		if cands := host.snapshotPublished(); len(cands) != 0 {
+			t.Fatalf("expected 0 published candidates after transition back to EDM, got %+v", cands)
+		}
+		host.mu.Lock()
+		withdrew := slices.Contains(host.withdrawn, eimID)
+		host.mu.Unlock()
+		if !withdrew {
+			t.Fatalf("expected candidate %q to be withdrawn on transition to symmetric NAT", eimID)
+		}
+		if p.LastNATMappingType() != stun.NATMappingEDM {
+			t.Fatalf("LastNATMappingType = %q, want %q", p.LastNATMappingType(), stun.NATMappingEDM)
+		}
+	})
+
+	t.Run("single_server_secondary_failure_duplicate_and_disabled", func(t *testing.T) {
+		// 1. Single server -> nat:unknown.
+		srv1 := startTestSTUNServer(t, true)
+		mapped1 := netip.MustParseAddrPort("203.0.113.30:47001")
+		srv1.SetOverride(&mapped1)
+
+		sharedSingle := newTestSTUNSharedSocket(t, "udp_single")
+		hostSingle := newStubSTUNHost("n_single_node")
+		defer hostSingle.bus.Close()
+		hostSingle.sockets["udp_single"] = sharedSingle
+
+		cfgSingle := stun.DefaultConfig()
+		cfgSingle.Socket = "udp_single"
+		cfgSingle.Servers = []string{srv1.Addr()}
+		cfgSingle.RefreshInterval = schema.Duration(10 * time.Second)
+		cfgSingle.RequestTimeout = schema.Duration(200 * time.Millisecond)
+
+		pSingle := stun.New()
+		if err := pSingle.Provision(contract.ProvisionContext{InstanceID: "stun_single"}, cfgSingle); err != nil {
+			t.Fatalf("Provision single: %v", err)
+		}
+		pSingle.BindNetworkHost(hostSingle)
+		if err := pSingle.Start(context.Background()); err != nil {
+			t.Fatalf("Start single: %v", err)
+		}
+		defer func() { _ = pSingle.Stop(context.Background()) }()
+
+		waitForCondition(t, 2*time.Second, "single-server nat:unknown publish", func() bool {
+			return len(hostSingle.snapshotPublished()) == 1
+		})
+		if c := hostSingle.snapshotPublished()[0]; !slices.Contains(c.Tags, "nat:unknown") {
+			t.Fatalf("expected nat:unknown tag for single server, got %v", c.Tags)
+		}
+		if pSingle.LastNATMappingType() != stun.NATMappingUnknown {
+			t.Fatalf("LastNATMappingType = %q, want %q", pSingle.LastNATMappingType(), stun.NATMappingUnknown)
+		}
+
+		// 2. Secondary server fails -> nat:unknown, then recovers -> republishes nat:eim even on same AddrPort!
+		srv2 := startTestSTUNServer(t, true)
+		srv2.drop.Store(true)
+		srv2.SetOverride(&mapped1)
+
+		sharedFail := newTestSTUNSharedSocket(t, "udp_sec_fail")
+		hostFail := newStubSTUNHost("n_sec_fail_node")
+		defer hostFail.bus.Close()
+		hostFail.sockets["udp_sec_fail"] = sharedFail
+
+		cfgFail := stun.DefaultConfig()
+		cfgFail.Socket = "udp_sec_fail"
+		cfgFail.Servers = []string{srv1.Addr(), srv2.Addr()}
+		cfgFail.RefreshInterval = schema.Duration(10 * time.Second)
+		cfgFail.RequestTimeout = schema.Duration(60 * time.Millisecond)
+		cfgFail.MaxRetries = 0
+
+		pFail := stun.New()
+		if err := pFail.Provision(contract.ProvisionContext{InstanceID: "stun_sec_fail"}, cfgFail); err != nil {
+			t.Fatalf("Provision sec_fail: %v", err)
+		}
+		pFail.BindNetworkHost(hostFail)
+		if err := pFail.Start(context.Background()); err != nil {
+			t.Fatalf("Start sec_fail: %v", err)
+		}
+		defer func() { _ = pFail.Stop(context.Background()) }()
+
+		waitForCondition(t, 2*time.Second, "secondary-failed nat:unknown publish", func() bool {
+			return len(hostFail.snapshotPublished()) == 1
+		})
+		if c := hostFail.snapshotPublished()[0]; !slices.Contains(c.Tags, "nat:unknown") {
+			t.Fatalf("expected nat:unknown when 2nd server fails, got %v", c.Tags)
+		}
+
+		// Secondary server recovers with same mapped AddrPort -> candidate tags must update to nat:eim!
+		srv2.drop.Store(false)
+		if _, err := pFail.RefreshNow(context.Background()); err != nil {
+			t.Fatalf("RefreshNow after 2nd server recovery: %v", err)
+		}
+		if c := hostFail.snapshotPublished()[0]; !slices.Contains(c.Tags, "nat:eim") {
+			t.Fatalf("expected candidate tags updated to nat:eim on same AddrPort, got %v", c.Tags)
+		}
+
+		// 3. detect_nat_type=false with 2 servers -> secondary server is NOT probed.
+		srvA := startTestSTUNServer(t, true)
+		srvB := startTestSTUNServer(t, true)
+		srvA.SetOverride(&mapped1)
+		srvB.SetOverride(&mapped1)
+
+		sharedOff := newTestSTUNSharedSocket(t, "udp_detect_off")
+		hostOff := newStubSTUNHost("n_detect_off")
+		defer hostOff.bus.Close()
+		hostOff.sockets["udp_detect_off"] = sharedOff
+
+		cfgOff := stun.DefaultConfig()
+		cfgOff.Socket = "udp_detect_off"
+		cfgOff.Servers = []string{srvA.Addr(), srvB.Addr()}
+		cfgOff.RefreshInterval = schema.Duration(10 * time.Second)
+		cfgOff.RequestTimeout = schema.Duration(200 * time.Millisecond)
+		cfgOff.DetectNATType = false
+
+		pOff := stun.New()
+		if err := pOff.Provision(contract.ProvisionContext{InstanceID: "stun_off"}, cfgOff); err != nil {
+			t.Fatalf("Provision detect_off: %v", err)
+		}
+		pOff.BindNetworkHost(hostOff)
+		if err := pOff.Start(context.Background()); err != nil {
+			t.Fatalf("Start detect_off: %v", err)
+		}
+		defer func() { _ = pOff.Stop(context.Background()) }()
+
+		waitForCondition(t, 2*time.Second, "detect_nat_type=false publish", func() bool {
+			return len(hostOff.snapshotPublished()) == 1
+		})
+		if c := hostOff.snapshotPublished()[0]; !slices.Contains(c.Tags, "nat:unknown") {
+			t.Fatalf("expected nat:unknown when detect_nat_type=false, got %v", c.Tags)
+		}
+		if got := srvB.requests.Load(); got != 0 {
+			t.Fatalf("expected 0 requests to secondary server when detect_nat_type=false, got %d", got)
+		}
+
+		// 4. Duplicate server entries -> skipped as non-distinct -> nat:unknown.
+		sharedDup := newTestSTUNSharedSocket(t, "udp_dup_srv")
+		hostDup := newStubSTUNHost("n_dup_srv")
+		defer hostDup.bus.Close()
+		hostDup.sockets["udp_dup_srv"] = sharedDup
+
+		cfgDup := stun.DefaultConfig()
+		cfgDup.Socket = "udp_dup_srv"
+		cfgDup.Servers = []string{srvA.Addr(), srvA.Addr()}
+		cfgDup.RefreshInterval = schema.Duration(10 * time.Second)
+		cfgDup.RequestTimeout = schema.Duration(200 * time.Millisecond)
+
+		pDup := stun.New()
+		if err := pDup.Provision(contract.ProvisionContext{InstanceID: "stun_dup"}, cfgDup); err != nil {
+			t.Fatalf("Provision dup: %v", err)
+		}
+		pDup.BindNetworkHost(hostDup)
+		if err := pDup.Start(context.Background()); err != nil {
+			t.Fatalf("Start dup: %v", err)
+		}
+		defer func() { _ = pDup.Stop(context.Background()) }()
+
+		waitForCondition(t, 2*time.Second, "duplicate server nat:unknown publish", func() bool {
+			return len(hostDup.snapshotPublished()) == 1
+		})
+		if c := hostDup.snapshotPublished()[0]; !slices.Contains(c.Tags, "nat:unknown") {
+			t.Fatalf("expected nat:unknown for duplicate STUN servers, got %v", c.Tags)
+		}
 	})
 }
