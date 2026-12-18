@@ -87,9 +87,14 @@ type RuntimeConfig struct {
 		Enabled bool `json:"enabled,omitempty" jsonschema:"default=true,description=是否开启本机只读状态 IPC"`
 	} `json:"admin_ipc,omitempty" jsonschema:"description=本机状态 IPC 配置"`
 	ShutdownTimeout schema.Duration `json:"shutdown_timeout,omitempty" jsonschema:"description=优雅关停总超时（默认 5s）"`
+	Reload          struct {
+		Watch         bool            `json:"watch,omitempty" jsonschema:"default=false,description=是否自动监听配置文件及引用文件变更并热重载"`
+		WatchInterval schema.Duration `json:"watch_interval,omitempty" jsonschema:"description=配置文件变更轮询间隔（默认 2s，最小 200ms）"`
+		Debounce      schema.Duration `json:"debounce,omitempty" jsonschema:"description=检测到文件变更后的防抖等待时间（默认 500ms，最小 50ms）"`
+	} `json:"reload,omitempty" jsonschema:"description=配置热重载配置"`
 }
 
-// DefaultRuntimeConfig returns a RuntimeConfig populated with 05 §0.1 defaults.
+// DefaultRuntimeConfig returns a RuntimeConfig populated with 05 §0.1 and 07 §0 defaults.
 func DefaultRuntimeConfig() RuntimeConfig {
 	var rc RuntimeConfig
 	rc.Console.Level = "info"
@@ -99,6 +104,9 @@ func DefaultRuntimeConfig() RuntimeConfig {
 	rc.LogFile.MaxFiles = 5
 	rc.AdminIPC.Enabled = true
 	rc.ShutdownTimeout = schema.Duration(5 * time.Second)
+	rc.Reload.Watch = false
+	rc.Reload.WatchInterval = schema.Duration(2 * time.Second)
+	rc.Reload.Debounce = schema.Duration(500 * time.Millisecond)
 	return rc
 }
 

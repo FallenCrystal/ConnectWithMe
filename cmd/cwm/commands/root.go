@@ -14,17 +14,57 @@ import (
 	"github.com/spf13/cobra"
 )
 
+func init() {
+	// Disable Cobra's Windows explorer-launch check (inconshreveable/mousetrap),
+	// which enumerates all OS processes via CreateToolhelp32Snapshot on every run
+	// and frequently triggers antivirus behavioral heuristics.
+	cobra.MousetrapHelpText = ""
+}
+
 // Version is the CLI version string, overridable via -ldflags "-X ConnectWithMe/cmd/cwm/commands.Version=...".
 var Version = "0.1.0"
 
 const (
+	defaultAppUse   = "cwm"
+	defaultAppShort = "ConnectWithMe — 微内核、全插件化、跨平台、免提权组网工具"
+
 	formatText = "text"
 	formatJSON = "json"
 )
 
+// AppOptions customizes branding and extra subcommands for external CLI binaries built on ConnectWithMe.
+type AppOptions struct {
+	Use           string           // Default "cwm"
+	Short         string           // Default ConnectWithMe summary
+	Version       string           // Default commands.Version
+	ExtraCommands []*cobra.Command // Optional additional subcommands
+}
+
+func (a AppOptions) normalized() AppOptions {
+	if a.Use == "" {
+		a.Use = defaultAppUse
+	}
+	if a.Short == "" {
+		a.Short = defaultAppShort
+	}
+	if a.Version == "" {
+		a.Version = Version
+	}
+	return a
+}
+
 type rootOptions struct {
 	format   string
 	logLevel string
+	appUse   string
+	version  string
+}
+
+func (o *rootOptions) effectiveVersion() string {
+	if o != nil && o.version != "" {
+		return o.version
+	}
+	return Version
 }
 
 type exitError struct {
@@ -56,13 +96,19 @@ func ExecuteArgs(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 // ExecuteArgsContext executes the cwm CLI with an explicit context, arguments, and I/O streams.
 func ExecuteArgsContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return executeWithOptionsContext(ctx, AppOptions{}, args, stdin, stdout, stderr)
+}
+
+// ExecuteWithOptions executes a customized ConnectWithMe CLI binary with explicit arguments and I/O streams.
+func ExecuteWithOptions(app AppOptions, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return executeWithOptionsContext(context.Background(), app, args, stdin, stdout, stderr)
+}
+
+func executeWithOptionsContext(ctx context.Context, app AppOptions, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	opts := &rootOptions{
-		format: formatText,
-	}
-	cmd := newRootCmd(opts, stdin, stdout, stderr)
+	cmd := NewRootCommand(app, stdin, stdout, stderr)
 	cmd.SetArgs(args)
 
 	if err := cmd.ExecuteContext(ctx); err != nil {
@@ -80,10 +126,25 @@ func ExecuteArgsContext(ctx context.Context, args []string, stdin io.Reader, std
 	return 0
 }
 
-func newRootCmd(opts *rootOptions, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
+// NewRootCommand constructs the root Cobra command with customizable branding and extra subcommands.
+func NewRootCommand(app AppOptions, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
+	norm := app.normalized()
+	opts := &rootOptions{
+		format:  formatText,
+		appUse:  norm.Use,
+		version: norm.Version,
+	}
+	root := newRootCmd(norm, opts, stdin, stdout, stderr)
+	if len(norm.ExtraCommands) > 0 {
+		root.AddCommand(norm.ExtraCommands...)
+	}
+	return root
+}
+
+func newRootCmd(app AppOptions, opts *rootOptions, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	root := &cobra.Command{
-		Use:           "cwm",
-		Short:         "ConnectWithMe — 微内核、全插件化、跨平台、免提权组网工具",
+		Use:           app.Use,
+		Short:         app.Short,
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		Args:          cobra.ArbitraryArgs,
@@ -105,7 +166,7 @@ func newRootCmd(opts *rootOptions, stdin io.Reader, stdout, stderr io.Writer) *c
 					err:  fmt.Errorf("unknown command %q for %q", args[0], cmd.CommandPath()),
 				}
 			}
-			printConciseUsage(stderr)
+			printConciseUsage(stderr, app.Use)
 			return &exitError{code: 2, printed: true}
 		},
 	}
@@ -130,14 +191,18 @@ func newRootCmd(opts *rootOptions, stdin io.Reader, stdout, stderr io.Writer) *c
 		newBundleCmd(opts),
 		newToolCmd(opts),
 		newStatusCmd(opts),
+		newReloadCmd(opts),
 		newVersionCmd(opts),
 	)
 
 	return root
 }
 
-func printConciseUsage(w io.Writer) {
-	fmt.Fprintln(w, "用法: cwm <command> [flags]")
+func printConciseUsage(w io.Writer, use string) {
+	if use == "" {
+		use = defaultAppUse
+	}
+	fmt.Fprintf(w, "用法: %s <command> [flags]\n", use)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "常用命令:")
 	fmt.Fprintln(w, "  up         启动节点并驻留运行 (别名: run; 必须显式指定 --profile)")
@@ -148,9 +213,10 @@ func printConciseUsage(w io.Writer) {
 	fmt.Fprintln(w, "  bundle     生成面向普通用户的跨平台发放包")
 	fmt.Fprintln(w, "  tool       调用插件离线工具 (如 auth.noise keygen/authorize)")
 	fmt.Fprintln(w, "  status     查询本机正在运行的 cwm 实例状态")
+	fmt.Fprintln(w, "  reload     向正在运行的 cwm 实例触发配置热重载")
 	fmt.Fprintln(w, "  version    输出版本与构建信息")
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "使用 \"cwm <command> --help\" 查看子命令详细参数。")
+	fmt.Fprintf(w, "使用 \"%s <command> --help\" 查看子命令详细参数。\n", use)
 }
 
 func validateFormat(format string) error {

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,12 +28,35 @@ const (
 	maxTransportSeq uint64 = 1 << 60
 	replayWindowBit        = 2048
 	replayWords            = replayWindowBit / 64 // 32
+	carrierLogRateInterval = 10 * time.Second
 )
+
+type carrierRateLimiter struct {
+	interval   time.Duration
+	lastNano   atomic.Int64
+	suppressed atomic.Uint64
+}
+
+func (r *carrierRateLimiter) allow(now time.Time) (bool, uint64) {
+	nowNano := now.UnixNano()
+	last := r.lastNano.Load()
+	if last != 0 && time.Duration(nowNano-last) < r.interval {
+		r.suppressed.Add(1)
+		return false, 0
+	}
+	if r.lastNano.CompareAndSwap(last, nowNano) {
+		return true, r.suppressed.Swap(0)
+	}
+	r.suppressed.Add(1)
+	return false, 0
+}
 
 type secureCarrier struct {
 	raw         contract.FrameCarrier
 	reliability model.ReliabilityKind
 	maxFrame    int
+	logger      *slog.Logger
+	peer        model.NodeID
 
 	sendCipher noise.Cipher
 	recvCipher noise.Cipher
@@ -42,6 +66,9 @@ type secureCarrier struct {
 
 	recvMu sync.Mutex
 	window replayWindow
+
+	replayLogLimit carrierRateLimiter
+	aeadLogLimit   carrierRateLimiter
 
 	// Optional responder-side hook to resend cached HS_RESP if a retransmitted HS_INIT
 	// arrives on the same carrier within 10s after Respond() returned.
@@ -57,19 +84,25 @@ func newSecureCarrier(
 	recvCS *noise.CipherState,
 	reliability model.ReliabilityKind,
 	onHSInit func(ctx context.Context, data []byte),
+	logger *slog.Logger,
+	peer model.NodeID,
 ) *secureCarrier {
 	maxFrame := raw.MaxFrameBytes() - transportOverhead
 	if maxFrame < 0 {
 		maxFrame = 0
 	}
 	return &secureCarrier{
-		raw:         raw,
-		reliability: reliability,
-		maxFrame:    maxFrame,
-		sendCipher:  sendCS.Cipher(),
-		recvCipher:  recvCS.Cipher(),
-		window:      replayWindow{ordered: reliability == model.ReliabilityOrderedStream},
-		onHSInit:    onHSInit,
+		raw:            raw,
+		reliability:    reliability,
+		maxFrame:       maxFrame,
+		logger:         logger,
+		peer:           peer,
+		sendCipher:     sendCS.Cipher(),
+		recvCipher:     recvCS.Cipher(),
+		window:         replayWindow{ordered: reliability == model.ReliabilityOrderedStream},
+		replayLogLimit: carrierRateLimiter{interval: carrierLogRateInterval},
+		aeadLogLimit:   carrierRateLimiter{interval: carrierLogRateInterval},
+		onHSInit:       onHSInit,
 	}
 }
 
@@ -111,6 +144,9 @@ func (c *secureCarrier) SendFrame(ctx context.Context, frame *model.Buffer) erro
 	seq := c.sendSeq
 	if seq >= maxTransportSeq {
 		c.sendMu.Unlock()
+		if c.logger != nil {
+			c.logger.Warn("transport send sequence limit reached; closing link", "peer", c.peer, "seq", seq)
+		}
 		_ = c.Close()
 		return contract.ErrClosed
 	}
@@ -184,8 +220,16 @@ func (c *secureCarrier) RecvFrame(ctx context.Context) (*model.Buffer, error) {
 		if !allowed {
 			rawBuf.Release()
 			if c.reliability == model.ReliabilityOrderedStream {
+				if c.logger != nil {
+					c.logger.Warn("rejected out-of-order or replayed stream frame", "peer", c.peer, "seq", seq)
+				}
 				_ = c.Close()
 				return nil, contract.NewAuthError("protocol_error", fmt.Sprintf("auth.noise: out-of-order or replayed stream seq %d", seq))
+			}
+			if c.logger != nil {
+				if emit, sup := c.replayLogLimit.allow(time.Now()); emit {
+					c.logger.Debug("dropped replayed or out-of-window transport frame", "peer", c.peer, "seq", seq, "suppressed", sup)
+				}
 			}
 			continue
 		}
@@ -199,8 +243,16 @@ func (c *secureCarrier) RecvFrame(ctx context.Context) (*model.Buffer, error) {
 			ptBuf.Release()
 			rawBuf.Release()
 			if c.reliability == model.ReliabilityOrderedStream {
+				if c.logger != nil {
+					c.logger.Warn("stream frame failed AEAD verification; closing link", "peer", c.peer, "seq", seq)
+				}
 				_ = c.Close()
 				return nil, contract.WrapAuthError("protocol_error", fmt.Errorf("auth.noise: AEAD authentication failed: %w", err))
+			}
+			if c.logger != nil {
+				if emit, sup := c.aeadLogLimit.allow(time.Now()); emit {
+					c.logger.Debug("dropped datagram failing AEAD verification", "peer", c.peer, "seq", seq, "suppressed", sup)
+				}
 			}
 			continue
 		}
@@ -209,6 +261,9 @@ func (c *secureCarrier) RecvFrame(ctx context.Context) (*model.Buffer, error) {
 		if seq >= maxTransportSeq {
 			ptBuf.Release()
 			rawBuf.Release()
+			if c.logger != nil {
+				c.logger.Warn("transport recv sequence limit reached; closing link", "peer", c.peer, "seq", seq)
+			}
 			_ = c.Close()
 			return nil, contract.ErrClosed
 		}

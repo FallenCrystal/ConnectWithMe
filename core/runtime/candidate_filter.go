@@ -51,6 +51,15 @@ func newDNSCache(ttl time.Duration) *dnsCache {
 	}
 }
 
+func (c *dnsCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
 func (c *dnsCache) lookup(ctx context.Context, host string, base ipLookupFunc) ([]net.IP, error) {
 	if base == nil {
 		base = defaultIPLookup

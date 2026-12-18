@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -16,12 +17,43 @@ import (
 	"sync"
 	"time"
 
+	"ConnectWithMe/core/config"
+	"ConnectWithMe/core/contract"
 	"ConnectWithMe/core/runtime"
 )
+
+const defaultReloadTimeout = 15 * time.Second
+
+// ErrReloadConflict is returned when an instance cannot accept a reload (e.g. shutting down).
+var ErrReloadConflict = errors.New("adminipc: reload conflict")
 
 // SnapshotProvider provides read-only runtime status snapshots for the local IPC server.
 type SnapshotProvider interface {
 	Snapshot() runtime.EngineSnapshot
+}
+
+// ReloadProvider triggers a validated live configuration reload.
+type ReloadProvider interface {
+	Reload(ctx context.Context, reason string) (contract.ConfigReloadedEvent, error)
+}
+
+// ServerOption configures optional capabilities on an adminipc Server.
+type ServerOption func(*Server)
+
+// WithReloadProvider enables authenticated POST /v1/reload handling.
+func WithReloadProvider(rp ReloadProvider) ServerOption {
+	return func(s *Server) {
+		s.reloadProvider = rp
+	}
+}
+
+// WithLogger attaches a structured slog.Logger to the adminipc Server.
+func WithLogger(l *slog.Logger) ServerOption {
+	return func(s *Server) {
+		if l != nil {
+			s.logger = l.With(slog.String("component", "adminipc"))
+		}
+	}
 }
 
 // InstanceRecord is persisted to instance-<pid>.json in RunDir for local discovery.
@@ -33,14 +65,16 @@ type InstanceRecord struct {
 	StartedAt time.Time `json:"started_at"`
 }
 
-// Server exposes a local loopback-only, Bearer-authenticated read-only HTTP IPC endpoint.
+// Server exposes a local loopback-only, Bearer-authenticated HTTP IPC endpoint.
 type Server struct {
-	provider      SnapshotProvider
-	token         string
-	addr          string
-	discoveryPath string
-	ln            net.Listener
-	httpSrv       *http.Server
+	provider       SnapshotProvider
+	reloadProvider ReloadProvider
+	logger         *slog.Logger
+	token          string
+	addr           string
+	discoveryPath  string
+	ln             net.Listener
+	httpSrv        *http.Server
 
 	closeMu sync.Mutex
 	closed  bool
@@ -58,14 +92,19 @@ func RunDir() (string, error) {
 
 // Start binds 127.0.0.1:0, serves /v1/health and /v1/status, and writes instance-<pid>.json.
 func Start(provider SnapshotProvider, profilePath string) (*Server, error) {
+	return StartWithOptions(provider, profilePath)
+}
+
+// StartWithOptions binds 127.0.0.1:0 with optional capabilities (e.g. WithReloadProvider, WithLogger).
+func StartWithOptions(provider SnapshotProvider, profilePath string, opts ...ServerOption) (*Server, error) {
 	runDir, err := RunDir()
 	if err != nil {
 		return nil, err
 	}
-	return startWithRunDir(provider, profilePath, runDir)
+	return startWithRunDir(provider, profilePath, runDir, opts...)
 }
 
-func startWithRunDir(provider SnapshotProvider, profilePath string, runDir string) (*Server, error) {
+func startWithRunDir(provider SnapshotProvider, profilePath string, runDir string, opts ...ServerOption) (*Server, error) {
 	if provider == nil {
 		return nil, errors.New("adminipc: nil SnapshotProvider")
 	}
@@ -97,10 +136,16 @@ func startWithRunDir(provider SnapshotProvider, profilePath string, runDir strin
 		discoveryPath: discoveryPath,
 		ln:            ln,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/health", s.handleHealth)
 	mux.HandleFunc("/v1/status", s.handleStatus)
+	mux.HandleFunc("/v1/reload", s.handleReload)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "not found")
 	})
@@ -128,6 +173,9 @@ func startWithRunDir(provider SnapshotProvider, profilePath string, runDir strin
 		return nil, err
 	}
 
+	if s.logger != nil {
+		s.logger.Info("admin ipc listening", "local", s.addr, "reload_enabled", s.reloadProvider != nil)
+	}
 	return s, nil
 }
 
@@ -170,6 +218,9 @@ func (s *Server) Close(ctx context.Context) error {
 		}
 	}
 	s.wg.Wait()
+	if s.logger != nil {
+		s.logger.Info("admin ipc stopped", "local", s.addr)
+	}
 	return firstErr
 }
 
@@ -178,16 +229,26 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		authHeader := r.Header.Get("Authorization")
 		const prefix = "Bearer "
 		if !strings.HasPrefix(authHeader, prefix) {
+			if s.logger != nil {
+				s.logger.Warn("admin ipc rejected unauthorized request",
+					"method", r.Method,
+					"path", r.URL.Path,
+					"remote", r.RemoteAddr,
+					"reason", "missing_bearer")
+			}
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		got := authHeader[len(prefix):]
 		if len(got) != len(s.token) || subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+			if s.logger != nil {
+				s.logger.Warn("admin ipc rejected unauthorized request",
+					"method", r.Method,
+					"path", r.URL.Path,
+					"remote", r.RemoteAddr,
+					"reason", "invalid_bearer")
+			}
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-			return
-		}
-		if r.Method != http.MethodGet {
-			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -195,12 +256,81 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
 	snap := s.provider.Snapshot()
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.reloadProvider == nil {
+		if s.logger != nil {
+			s.logger.Warn("admin ipc reload requested but no reload provider configured")
+		}
+		writeJSON(w, http.StatusNotImplemented, ReloadErrorResponse{
+			Error: "config reload is not enabled on this instance",
+		})
+		return
+	}
+
+	reqCtx := r.Context()
+	if _, hasDeadline := reqCtx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(reqCtx, defaultReloadTimeout)
+		defer cancel()
+	}
+
+	summary, err := s.reloadProvider.Reload(reqCtx, "ipc")
+	if err != nil {
+		status := http.StatusInternalServerError
+		var diags []config.Diagnostic
+		var ce *config.ConfigError
+		switch {
+		case errors.Is(err, ErrReloadConflict) || errors.Is(err, contract.ErrClosed):
+			status = http.StatusConflict
+		case errors.As(err, &ce) || errors.Is(err, runtime.ErrReloadRejected):
+			status = http.StatusUnprocessableEntity
+			diags = config.ExtractDiagnostics(err)
+		}
+		if s.logger != nil {
+			if status == http.StatusUnprocessableEntity {
+				s.logger.Warn("admin ipc reload rejected", "status", status, "err", err)
+			} else {
+				s.logger.Error("admin ipc reload failed", "status", status, "err", err)
+			}
+		}
+		writeJSON(w, status, ReloadErrorResponse{
+			Error:       err.Error(),
+			Diagnostics: diags,
+		})
+		return
+	}
+
+	resp := ReloadResponse{
+		ReloadedAt: time.Now().UTC(),
+		Summary:    summary,
+	}
+	if s.logger != nil {
+		s.logger.Info("admin ipc reload succeeded",
+			"generation", summary.Generation,
+			"revoked_peers", len(summary.RevokedPeers),
+			"log_level_changed", summary.LogLevelChanged)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

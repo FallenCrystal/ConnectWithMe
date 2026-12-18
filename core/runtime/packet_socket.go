@@ -3,10 +3,12 @@ package runtime
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"ConnectWithMe/core/contract"
 	"ConnectWithMe/core/model"
@@ -16,7 +18,38 @@ const (
 	// DefaultSubscriptionQueueDepth is the bounded per-subscription packet queue depth (05 §0.2).
 	DefaultSubscriptionQueueDepth = 1024
 	maxDatagramReadBytes          = 65536
+	packetSockLogRateInterval     = 10 * time.Second
 )
+
+type logRateLimiter struct {
+	interval   time.Duration
+	lastNano   atomic.Int64
+	suppressed atomic.Uint64
+}
+
+func newLogRateLimiter(interval time.Duration) *logRateLimiter {
+	if interval <= 0 {
+		interval = packetSockLogRateInterval
+	}
+	return &logRateLimiter{interval: interval}
+}
+
+func (r *logRateLimiter) allow(now time.Time) (bool, uint64) {
+	if r == nil {
+		return true, 0
+	}
+	nowNano := now.UnixNano()
+	last := r.lastNano.Load()
+	if last != 0 && time.Duration(nowNano-last) < r.interval {
+		r.suppressed.Add(1)
+		return false, 0
+	}
+	if r.lastNano.CompareAndSwap(last, nowNano) {
+		return true, r.suppressed.Swap(0)
+	}
+	r.suppressed.Add(1)
+	return false, 0
+}
 
 type queuedPacket struct {
 	data []byte
@@ -26,8 +59,9 @@ type queuedPacket struct {
 // SharedPacketSocket multiplexes a single underlying contract.PacketSocket across
 // multiple prioritized subscribers using stateless PacketClassifier predicates.
 type SharedPacketSocket struct {
-	id  string
-	raw contract.PacketSocket
+	id     string
+	raw    contract.PacketSocket
+	logger *slog.Logger
 
 	mu          sync.RWMutex
 	subs        []*packetSubscription
@@ -37,22 +71,34 @@ type SharedPacketSocket struct {
 	unmatchedDrops atomic.Uint64
 	overflowDrops  atomic.Uint64
 
+	unmatchedLogLimit *logRateLimiter
+	overflowLogLimit  *logRateLimiter
+
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closedCh  chan struct{}
 	wg        sync.WaitGroup
 }
 
+var _ contract.PacketSocketWriter = (*SharedPacketSocket)(nil)
+
 // NewSharedPacketSocket wraps raw in a SharedPacketSocket and starts its single read loop.
 func NewSharedPacketSocket(id string, raw contract.PacketSocket) (*SharedPacketSocket, error) {
+	return newSharedPacketSocketWithLogger(id, raw, nil)
+}
+
+func newSharedPacketSocketWithLogger(id string, raw contract.PacketSocket, logger *slog.Logger) (*SharedPacketSocket, error) {
 	if raw == nil {
 		return nil, errors.New("runtime: nil PacketSocket")
 	}
 	s := &SharedPacketSocket{
-		id:          id,
-		raw:         raw,
-		attachments: make(map[string]any),
-		closedCh:    make(chan struct{}),
+		id:                id,
+		raw:               raw,
+		logger:            logger,
+		attachments:       make(map[string]any),
+		unmatchedLogLimit: newLogRateLimiter(packetSockLogRateInterval),
+		overflowLogLimit:  newLogRateLimiter(packetSockLogRateInterval),
+		closedCh:          make(chan struct{}),
 	}
 	s.wg.Add(1)
 	go s.readLoop()
@@ -69,6 +115,14 @@ func (s *SharedPacketSocket) LocalEndpoint() model.EndpointDesc {
 
 func (s *SharedPacketSocket) ResolveAddr(ep model.EndpointDesc) (contract.PacketAddr, error) {
 	return s.raw.ResolveAddr(ep)
+}
+
+// WriteTo transmits p directly on the underlying PacketSocket without needing a subscription.
+func (s *SharedPacketSocket) WriteTo(p []byte, to contract.PacketAddr) (int, error) {
+	if s.closed.Load() {
+		return 0, contract.ErrClosed
+	}
+	return s.raw.WriteTo(p, to)
 }
 
 // DroppedUnmatched returns the number of inbound datagrams discarded because no classifier matched.
@@ -160,6 +214,9 @@ func (s *SharedPacketSocket) readLoop() {
 			if s.closed.Load() || errors.Is(err, net.ErrClosed) || errors.Is(err, contract.ErrClosed) {
 				return
 			}
+			if s.logger != nil {
+				s.logger.Error("shared packet socket read loop terminated unexpectedly", "err", err)
+			}
 			return
 		}
 		if n < 0 {
@@ -179,6 +236,18 @@ func (s *SharedPacketSocket) readLoop() {
 
 		if matched == nil {
 			s.unmatchedDrops.Add(1)
+			if s.logger != nil {
+				if emit, sup := s.unmatchedLogLimit.allow(time.Now()); emit {
+					remoteStr := ""
+					if from != nil {
+						remoteStr = from.String()
+					}
+					s.logger.Debug("dropped unmatched datagram on shared packet socket",
+						"remote", remoteStr,
+						"bytes", n,
+						"suppressed", sup)
+				}
+			}
 			continue
 		}
 
@@ -234,10 +303,12 @@ func (sub *packetSubscription) enqueue(qp queuedPacket) {
 	}
 
 	// Queue full: drop oldest and push newest (03 §2.2).
+	dropped := false
 	select {
 	case <-sub.ch:
 		sub.overflowDrops.Add(1)
 		sub.parent.overflowDrops.Add(1)
+		dropped = true
 	default:
 	}
 	select {
@@ -246,6 +317,14 @@ func (sub *packetSubscription) enqueue(qp queuedPacket) {
 		// Another writer filled the slot concurrently; count drop.
 		sub.overflowDrops.Add(1)
 		sub.parent.overflowDrops.Add(1)
+		dropped = true
+	}
+	if dropped && sub.parent.logger != nil {
+		if emit, sup := sub.parent.overflowLogLimit.allow(time.Now()); emit {
+			sub.parent.logger.Warn("shared packet socket subscription queue overflow; dropped oldest datagram",
+				"subscriber", sub.name,
+				"suppressed", sup)
+		}
 	}
 }
 

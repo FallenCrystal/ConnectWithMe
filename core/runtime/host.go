@@ -3,12 +3,15 @@ package runtime
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 
 	"ConnectWithMe/core/contract"
 	"ConnectWithMe/core/control"
+	"ConnectWithMe/core/events"
 	"ConnectWithMe/core/model"
 )
 
@@ -16,13 +19,55 @@ type networkHost struct {
 	rt *NetworkRuntime
 }
 
+var (
+	_ contract.JSONConnectorDialer  = (*networkHost)(nil)
+	_ contract.LocalEndpointRevoker = (*networkHost)(nil)
+)
+
 type boundNetworkHost struct {
 	*networkHost
-	pluginID string
+	pluginType string
+	pluginID   string
+	logger     *slog.Logger
+}
+
+var (
+	_ contract.JSONConnectorDialer  = (*boundNetworkHost)(nil)
+	_ contract.LocalEndpointRevoker = (*boundNetworkHost)(nil)
+)
+
+func (rt *NetworkRuntime) newBoundHost(pluginType, pluginID string) *boundNetworkHost {
+	return &boundNetworkHost{
+		networkHost: rt.host,
+		pluginType:  pluginType,
+		pluginID:    pluginID,
+		logger:      withPluginLogger(rt.Logger, rt.ID, pluginType, pluginID),
+	}
+}
+
+func withPluginLogger(netLogger *slog.Logger, netID model.NetworkID, pluginType, pluginID string) *slog.Logger {
+	if netLogger == nil {
+		return events.PluginLogger(slog.Default(), netID, pluginType, pluginID)
+	}
+	return netLogger.With(
+		slog.String("plugin_type", pluginType),
+		slog.String("plugin_id", pluginID),
+	)
+}
+
+func (h *boundNetworkHost) Logger() *slog.Logger {
+	if h.logger != nil {
+		return h.logger
+	}
+	return h.networkHost.Logger()
 }
 
 func (h *boundNetworkHost) AnnounceLocalEndpoint(name string, ep model.EndpointDesc) {
 	h.rt.announceLocalEndpoint(h.pluginID, name, ep)
+}
+
+func (h *boundNetworkHost) RevokeLocalEndpoint(name string) {
+	h.rt.revokeLocalEndpoint(h.pluginID, name)
 }
 
 func (h *networkHost) NetworkID() model.NetworkID {
@@ -64,6 +109,58 @@ func (h *networkHost) Connector(handlerType string) (contract.CandidateConnector
 	return c, ok
 }
 
+// DialConnectorJSON implements contract.JSONConnectorDialer so plugins can dial another plugin's
+// CandidateConnector via JSON spec and local_options without importing its Go package.
+func (h *networkHost) DialConnectorJSON(
+	ctx context.Context,
+	handlerType string,
+	target model.NodeID,
+	specJSON json.RawMessage,
+	localOptionsJSON json.RawMessage,
+) (contract.RawLink, error) {
+	conn, ok := h.Connector(handlerType)
+	if !ok {
+		return nil, fmt.Errorf("runtime: no connector registered for %q", handlerType)
+	}
+
+	h.rt.mu.RLock()
+	decodeSpec := h.rt.DecodeDialSpec
+	decodeLocal := h.rt.DecodeLocalOptions
+	eng := h.rt.Engine
+	h.rt.mu.RUnlock()
+
+	if decodeSpec == nil && eng != nil && eng.Registry != nil {
+		decodeSpec = makeDialSpecDecoder(eng.Registry)
+	}
+	if decodeLocal == nil && eng != nil && eng.Registry != nil {
+		decodeLocal = makeLocalOptionsDecoder(eng.Registry)
+	}
+
+	var spec any
+	if decodeSpec != nil {
+		var err error
+		spec, err = decodeSpec(handlerType, specJSON)
+		if err != nil {
+			return nil, fmt.Errorf("runtime: decode %s dial spec: %w", handlerType, err)
+		}
+	} else if len(specJSON) > 0 {
+		spec = specJSON
+	}
+
+	var localOpts any
+	if decodeLocal != nil {
+		var err error
+		localOpts, err = decodeLocal(handlerType, localOptionsJSON)
+		if err != nil {
+			return nil, fmt.Errorf("runtime: decode %s local_options: %w", handlerType, err)
+		}
+	} else if len(localOptionsJSON) > 0 {
+		localOpts = localOptionsJSON
+	}
+
+	return conn.Connect(ctx, target, spec, localOpts)
+}
+
 func (h *networkHost) EngineAttachment(key string, create func() any) any {
 	if h.rt.Engine == nil {
 		return h.rt.localAttachment(key, create)
@@ -77,6 +174,10 @@ func (h *networkHost) SubscribeEvents(types ...contract.EventType) (<-chan contr
 
 func (h *networkHost) AnnounceLocalEndpoint(name string, ep model.EndpointDesc) {
 	h.rt.announceLocalEndpoint("", name, ep)
+}
+
+func (h *networkHost) RevokeLocalEndpoint(name string) {
+	h.rt.revokeLocalEndpoint("", name)
 }
 
 func (h *networkHost) PublishCandidate(c model.Candidate) {
@@ -172,12 +273,21 @@ func (h *networkHost) PublishService(desc model.ServiceDescriptor, codecs []cont
 		h.rt.Control.SyncLocalServiceUpsert(stored)
 	}
 	h.rt.emitEvent(contract.EventServiceCatalog, stored.OwnerNode, 0, stored)
+	if l := h.rt.netLogger(); l != nil {
+		l.Info("local service published",
+			"service_id", stored.ServiceID,
+			"kind", stored.Kind,
+			"delivery", stored.Delivery)
+	}
 	return func() {
 		h.rt.Catalog.UnregisterLocal(stored.OwnerNode, stored.ServiceID)
 		if h.rt.Control != nil {
 			h.rt.Control.SyncLocalServiceWithdraw(stored.OwnerNode, stored.ServiceID)
 		}
 		h.rt.emitEvent(contract.EventServiceCatalog, stored.OwnerNode, 0, stored)
+		if l := h.rt.netLogger(); l != nil {
+			l.Info("local service unpublished", "service_id", stored.ServiceID)
+		}
 	}, nil
 }
 

@@ -2,6 +2,7 @@ package contract
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"ConnectWithMe/core/model"
@@ -139,6 +140,24 @@ const (
 	LinkDraining  LinkState = 4
 	LinkDead      LinkState = 5
 )
+
+// String returns the canonical snake_case string name for LinkState.
+func (s LinkState) String() string {
+	switch s {
+	case LinkWarmingUp:
+		return "warming_up"
+	case LinkActive:
+		return "active"
+	case LinkSuspect:
+		return "suspect"
+	case LinkDraining:
+		return "draining"
+	case LinkDead:
+		return "dead"
+	default:
+		return fmt.Sprintf("unknown(%d)", s)
+	}
+}
 
 type LinkMetricsSnapshot struct {
 	LinkID         model.LinkID    `json:"link_id"`

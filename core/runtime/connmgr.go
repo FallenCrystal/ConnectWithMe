@@ -3,11 +3,13 @@ package runtime
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"slices"
 	"sync"
 	"time"
 
+	"ConnectWithMe/core/config"
 	"ConnectWithMe/core/contract"
 	"ConnectWithMe/core/control"
 	"ConnectWithMe/core/model"
@@ -77,6 +79,7 @@ func newTargetState(key string) *targetState {
 // ConnectionManager schedules bootstrap and remote candidate dialing for upstreams and on-demand peers (03 §5).
 type ConnectionManager struct {
 	rt                 *NetworkRuntime
+	logger             *slog.Logger
 	maxConcurrentDials int
 	dialStagger        time.Duration
 	recheckInterval    time.Duration
@@ -124,8 +127,14 @@ func NewConnectionManager(rt *NetworkRuntime) *ConnectionManager {
 		idleTimeout = defaultPeerIdleTimeout
 	}
 
+	var logger *slog.Logger
+	if rt.Logger != nil {
+		logger = rt.Logger.With(slog.String("component", "connmgr"))
+	}
+
 	cm := &ConnectionManager{
 		rt:                 rt,
+		logger:             logger,
 		maxConcurrentDials: maxDials,
 		dialStagger:        stagger,
 		recheckInterval:    recheck,
@@ -239,6 +248,126 @@ func (cm *ConnectionManager) NotifyWakeup() {
 	case cm.wakeupCh <- struct{}{}:
 	default:
 	}
+}
+
+// UpdateConfig atomically reconciles ConnectionConfig, upstreams, and dial_profiles on live reload (07 §2.4 Step 2.7, §5.2).
+func (cm *ConnectionManager) UpdateConfig(cfg config.ConnectionConfig, upstreams []provisionedUpstream, dialProfiles []provisionedDialProfile) {
+	maxDials := cfg.MaxConcurrentDials
+	if maxDials <= 0 {
+		maxDials = defaultMaxConcurrentDials
+	}
+	stagger := cfg.DialStagger.AsDuration()
+	if stagger <= 0 {
+		stagger = defaultDialStagger
+	}
+	recheck := cfg.CandidateRecheckInterval.AsDuration()
+	if recheck <= 0 {
+		recheck = defaultRecheckInterval
+	}
+	idleTimeout := cfg.PeerSessionIdleTimeout.AsDuration()
+	if idleTimeout <= 0 {
+		idleTimeout = defaultPeerIdleTimeout
+	}
+
+	cm.mu.Lock()
+	cm.maxConcurrentDials = maxDials
+	cm.dialStagger = stagger
+	cm.recheckInterval = recheck
+	cm.peerIdleTimeout = idleTimeout
+	cm.dnsCache.clear()
+
+	oldByID := make(map[string]*upstreamEntry, len(cm.upstreams))
+	for _, old := range cm.upstreams {
+		oldByID[old.cfg.ID] = old
+	}
+
+	nextUpstreams := make([]*upstreamEntry, 0, len(upstreams))
+	keptKeys := make(map[string]bool, len(upstreams))
+	for _, u := range upstreams {
+		bMin := u.ReconnectBackoffMin
+		if bMin <= 0 {
+			bMin = defaultReconnectBackoffMin
+		}
+		bMax := u.ReconnectBackoffMax
+		if bMax <= 0 {
+			bMax = defaultReconnectBackoffMax
+		}
+		if bMax < bMin {
+			bMax = bMin
+		}
+		targetNode := u.TargetNode
+		old := oldByID[u.ID]
+		if targetNode == "" && old != nil && old.targetNode != "" {
+			// Preserve resolved targetNode for existing upstream so healthy sessions are not disrupted.
+			targetNode = old.targetNode
+		}
+		nextUpstreams = append(nextUpstreams, &upstreamEntry{
+			cfg:                     u,
+			targetNode:              targetNode,
+			backoffMin:              bMin,
+			backoffMax:              bMax,
+			consecutiveUnauthorized: 0,
+		})
+		key := "up:" + u.ID
+		keptKeys[key] = true
+		if ts, ok := cm.targets[key]; ok {
+			oldCands := make(map[string]provisionedCandidate)
+			if old != nil {
+				for _, bc := range old.cfg.Bootstrap {
+					oldCands[bc.ID] = bc
+				}
+			}
+			for _, bc := range u.Bootstrap {
+				prev, existed := oldCands[bc.ID]
+				if !existed || !provisionedCandidateEqual(prev, bc) {
+					delete(ts.candCooldown, bc.ID)
+					delete(ts.triedOnSession, bc.ID)
+				}
+			}
+			ts.nextRoundDialAt = time.Time{}
+			ts.roundBackoff = 0
+		}
+	}
+
+	for key := range cm.targets {
+		if len(key) > 3 && key[:3] == "up:" && !keptKeys[key] {
+			delete(cm.targets, key)
+		}
+	}
+
+	// Clear cooldowns across remaining targets so newly eligible remote candidates or updated dial_profiles retry promptly.
+	for _, ts := range cm.targets {
+		clear(ts.candCooldown)
+		ts.nextRoundDialAt = time.Time{}
+		ts.roundBackoff = 0
+	}
+
+	cm.upstreams = nextUpstreams
+	cm.fatalAuthTriggered = false
+	cm.mu.Unlock()
+
+	if cm.rt != nil {
+		cm.rt.clearFatalAuth()
+	}
+	if cm.logger != nil {
+		cm.logger.Info("connection manager config updated",
+			"upstreams", len(nextUpstreams),
+			"dial_profiles", len(dialProfiles),
+			"max_concurrent_dials", maxDials)
+	}
+	cm.NotifyWakeup()
+}
+
+func provisionedCandidateEqual(a, b provisionedCandidate) bool {
+	if a.ID != b.ID ||
+		a.HandlerType != b.HandlerType ||
+		a.Priority != b.Priority ||
+		a.IsRelay != b.IsRelay ||
+		a.CostWeight != b.CostWeight ||
+		!slices.Equal(a.Tags, b.Tags) {
+		return false
+	}
+	return canonicalConfigEqual(a.DialSpec, b.DialSpec) && canonicalConfigEqual(a.LocalOptions, b.LocalOptions)
 }
 
 func (cm *ConnectionManager) notifyPeerResolved(candidateID string, peer model.NodeID) {
@@ -797,6 +926,9 @@ func (cm *ConnectionManager) checkFatalAuthLocked() {
 		}
 	}
 	cm.fatalAuthTriggered = true
+	if cm.logger != nil {
+		cm.logger.Error("all upstreams exceeded consecutive unauthorized retries", "retries", maxUnauthorizedRetries)
+	}
 	for _, u := range cm.upstreams {
 		if u.targetNode != "" {
 			cm.resolveWaitersLocked(u.targetNode, contract.ErrUnauthorized)
@@ -810,6 +942,14 @@ func (cm *ConnectionManager) runDialJob(job dialJob) {
 
 	dialCtx, cancel := context.WithTimeout(cm.ctx, dialAttemptTimeout)
 	defer cancel()
+
+	if cm.logger != nil {
+		cm.logger.Debug("dialing candidate",
+			"peer", job.targetNode,
+			"candidate_id", job.cand.ID,
+			"handler_type", job.cand.HandlerType,
+			"mode", job.mode)
+	}
 
 	raw, err := job.cand.Connector.Connect(dialCtx, job.targetNode, job.cand.DialSpec, job.cand.LocalOptions)
 	var pl *PhysicalLink
@@ -885,7 +1025,21 @@ func (cm *ConnectionManager) runDialJob(job dialJob) {
 		if st == contract.SessionActive {
 			cm.resolveWaitersLocked(peerID, nil)
 		}
+		if cm.logger != nil {
+			cm.logger.Debug("candidate dial succeeded",
+				"peer", peerID,
+				"candidate_id", job.cand.ID,
+				"handler_type", job.cand.HandlerType,
+				"link_id", pl.ID)
+		}
 	} else {
+		if cm.logger != nil {
+			cm.logger.Debug("candidate dial failed",
+				"peer", job.targetNode,
+				"candidate_id", job.cand.ID,
+				"handler_type", job.cand.HandlerType,
+				"err", err)
+		}
 		if job.mode == dialModeActiveSupp {
 			cd := job.ts.candCooldown[job.cand.ID]
 			cd.failures++
@@ -901,7 +1055,10 @@ func (cm *ConnectionManager) runDialJob(job dialJob) {
 }
 
 func (cm *ConnectionManager) sweepIdleOnDemandSessions(now time.Time) {
-	if cm.peerIdleTimeout <= 0 {
+	cm.mu.Lock()
+	idleTimeout := cm.peerIdleTimeout
+	cm.mu.Unlock()
+	if idleTimeout <= 0 {
 		return
 	}
 	cm.rt.sessionsMu.RLock()
@@ -914,7 +1071,11 @@ func (cm *ConnectionManager) sweepIdleOnDemandSessions(now time.Time) {
 	var toClose []*PeerSession
 
 	cm.mu.Lock()
+	idleTimeout = cm.peerIdleTimeout
 	for _, s := range list {
+		if idleTimeout <= 0 {
+			break
+		}
 		s.mu.RLock()
 		peer := s.Peer.NodeID
 		st := s.State
@@ -948,7 +1109,7 @@ func (cm *ConnectionManager) sweepIdleOnDemandSessions(now time.Time) {
 			cm.idleSince[peer] = now
 			continue
 		}
-		if now.Sub(since) >= cm.peerIdleTimeout {
+		if now.Sub(since) >= idleTimeout {
 			delete(cm.idleSince, peer)
 			delete(cm.onDemand, peer)
 			toClose = append(toClose, s)
@@ -961,6 +1122,11 @@ func (cm *ConnectionManager) sweepIdleOnDemandSessions(now time.Time) {
 		ctrl := s.Control
 		peer := s.Peer.NodeID
 		s.mu.RUnlock()
+		if cm.logger != nil {
+			cm.logger.Info("closing idle on-demand peer session",
+				"peer", peer,
+				"idle_timeout_ms", idleTimeout.Milliseconds())
+		}
 		if ctrl != nil {
 			// Best-effort going_away so remote peer does not wait 60s in Orphaned.
 			if env, err := control.EncodeEnvelope(control.TypeGoingAway, control.GoingAwayPayload{Reason: "idle_timeout"}); err == nil {

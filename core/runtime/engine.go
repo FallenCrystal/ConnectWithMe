@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ConnectWithMe/core/config"
@@ -45,18 +46,30 @@ type LocalEndpointInfo struct {
 
 // EngineRuntime orchestrates 1..K isolated NetworkRuntime instances and process-wide shared state.
 type EngineRuntime struct {
-	Registry  *registry.Registry
-	Networks  map[model.NetworkID]*NetworkRuntime
-	Events    *events.EventBus
-	Version   string
-	Profile   string
-	StartedAt time.Time
+	Registry            *registry.Registry
+	Networks            map[model.NetworkID]*NetworkRuntime
+	Events              *events.EventBus
+	Version             string
+	Profile             string
+	StartedAt           time.Time
 	Logger              *slog.Logger
 	OnFatalAuthRejected func(netID model.NetworkID, err error)
 
-	shutdownTimeout time.Duration
+	rawLogger        *slog.Logger
+	shutdownTimeout  time.Duration
+	onLogLevelUpdate func(consoleLevel, fileLevel string) bool
+
+	reloadMu    sync.Mutex
+	currentLoad *config.LoadResult
+	reloadGen   uint64
+
+	stopping atomic.Bool
 
 	mu          sync.Mutex
+	running     bool
+	stopped     bool
+	runCtx      context.Context
+	runCancel   context.CancelFunc
 	attachments map[string]any
 	networkList []*NetworkRuntime
 }
@@ -75,7 +88,8 @@ func WithVersion(v string) EngineOption {
 func WithLogger(l *slog.Logger) EngineOption {
 	return func(e *EngineRuntime) {
 		if l != nil {
-			e.Logger = l
+			e.rawLogger = l
+			e.Logger = l.With(slog.String("component", "engine"))
 		}
 	}
 }
@@ -88,17 +102,27 @@ func WithFatalAuthHandler(fn func(netID model.NetworkID, err error)) EngineOptio
 	}
 }
 
+// WithLogLevelUpdater registers a callback invoked during Reload to apply updated console/file
+// log levels dynamically, returning whether any active log level changed.
+func WithLogLevelUpdater(fn func(consoleLevel, fileLevel string) bool) EngineOption {
+	return func(e *EngineRuntime) {
+		e.onLogLevelUpdate = fn
+	}
+}
+
 // NewEmptyEngine creates an EngineRuntime without pre-loaded config networks (for programmatic setup).
 func NewEmptyEngine(reg *registry.Registry, opts ...EngineOption) *EngineRuntime {
 	if reg == nil {
 		reg = registry.Default()
 	}
+	baseLog := slog.Default()
 	e := &EngineRuntime{
 		Registry:        reg,
 		Networks:        make(map[model.NetworkID]*NetworkRuntime),
 		Events:          events.NewBus(),
 		Version:         "0.1.0",
-		Logger:          slog.Default(),
+		rawLogger:       baseLog,
+		Logger:          baseLog.With(slog.String("component", "engine")),
 		shutdownTimeout: 5 * time.Second,
 		attachments:     make(map[string]any),
 	}
@@ -152,6 +176,7 @@ func NewEngine(loadRes *config.LoadResult, reg *registry.Registry, opts ...Engin
 	}
 	e := NewEmptyEngine(reg, opts...)
 	e.Profile = loadRes.ProfilePath
+	e.currentLoad = loadRes
 	if st := loadRes.Root.Runtime.ShutdownTimeout.AsDuration(); st > 0 {
 		e.shutdownTimeout = st
 	}
@@ -177,11 +202,16 @@ func NewEngine(loadRes *config.LoadResult, reg *registry.Registry, opts ...Engin
 
 func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath func(schema.FilePath) string) (*NetworkRuntime, error) {
 	netID := model.NetworkID(dn.Config.ID)
+	baseLog := e.rawLogger
+	if baseLog == nil {
+		baseLog = slog.Default()
+	}
+	netLogger := events.NetworkLogger(baseLog, netID)
 	rt := NewNetworkRuntime(NetworkRuntimeConfig{
 		ID:                  netID,
 		Engine:              e,
 		Events:              e.Events,
-		Logger:              events.NetworkLogger(e.Logger, netID),
+		Logger:              netLogger,
 		MuxSpec:             dn.Mux.Spec,
 		MuxCfg:              dn.Mux.Config,
 		PathSpec:            dn.PathPolicy.Spec,
@@ -193,6 +223,8 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 		OnFatalAuthRejected: e.OnFatalAuthRejected,
 	})
 	rt.DefaultOutbound = dn.Config.DefaultOutbound
+	rt.decodedNet = dn
+	rt.hasDecoded = true
 
 	provision := func(dp config.DecodedPlugin, idx int, mountID string, codecs []contract.ProtocolCodecPlugin) (contract.Plugin, string, error) {
 		inst := dp.Spec.NewPlugin()
@@ -204,7 +236,7 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 				InstanceID:  instID,
 				MountID:     mountID,
 				Codecs:      codecs,
-				Logger:      events.PluginLogger(e.Logger, netID, dp.Spec.Type, instID),
+				Logger:      withPluginLogger(netLogger, netID, dp.Spec.Type, instID),
 				ResolvePath: resolvePath,
 			}
 			if err := prov.Provision(pctx, dp.Config); err != nil {
@@ -215,13 +247,14 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 	}
 
 	type boundPlugin struct {
-		id     string
-		binder contract.HostBinder
+		pluginType string
+		id         string
+		binder     contract.HostBinder
 	}
 	var hostBinders []boundPlugin
-	trackBinder := func(instID string, p any) {
+	trackBinder := func(pluginType, instID string, p any) {
 		if hb, ok := p.(contract.HostBinder); ok {
-			hostBinders = append(hostBinders, boundPlugin{id: instID, binder: hb})
+			hostBinders = append(hostBinders, boundPlugin{pluginType: pluginType, id: instID, binder: hb})
 		}
 	}
 
@@ -237,11 +270,11 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 			return nil, fmt.Errorf("runtime: plugin %q does not implement OutboundPlugin", dp.Spec.Type)
 		}
 		rt.Outbounds[instID] = ob
-		rt.orderedOutbound = append(rt.orderedOutbound, mountedOutbound{id: instID, plugin: ob})
+		rt.orderedOutbound = append(rt.orderedOutbound, mountedOutbound{id: instID, dp: dp, plugin: ob})
 		if rt.DefaultOutbound == "" {
 			rt.DefaultOutbound = instID
 		}
-		trackBinder(instID, ob)
+		trackBinder(dp.Spec.Type, instID, ob)
 	}
 
 	authInst, authID, err := provision(dn.Auth, 0, "", nil)
@@ -253,22 +286,24 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 		return nil, fmt.Errorf("runtime: plugin %q does not implement AuthenticatorPlugin", dn.Auth.Spec.Type)
 	}
 	rt.Auth = authPlugin
+	rt.authID = authID
 	if tp, ok := authPlugin.(interface{ HandshakeTimeout() time.Duration }); ok {
 		if d := tp.HandshakeTimeout(); d > 0 {
 			rt.ConfirmTimeout = d
 		}
 	}
-	trackBinder(authID, authPlugin)
+	trackBinder(dn.Auth.Spec.Type, authID, authPlugin)
 
 	// Validate mux and path_policy configs with temporary instances if provided (03 §6.1).
 	if dn.Mux.Spec.NewPlugin != nil {
 		tmpMux := dn.Mux.Spec.NewPlugin()
 		if prov, ok := tmpMux.(contract.Provisioner); ok {
+			instID := resolveEnvelopeID(dn.Mux.Envelope, 0)
 			pctx := contract.ProvisionContext{
 				Context:     context.Background(),
 				NetworkID:   netID,
-				InstanceID:  resolveEnvelopeID(dn.Mux.Envelope, 0),
-				Logger:      events.PluginLogger(e.Logger, netID, dn.Mux.Spec.Type, resolveEnvelopeID(dn.Mux.Envelope, 0)),
+				InstanceID:  instID,
+				Logger:      withPluginLogger(netLogger, netID, dn.Mux.Spec.Type, instID),
 				ResolvePath: resolvePath,
 			}
 			if err := prov.Provision(pctx, dn.Mux.Config); err != nil {
@@ -279,11 +314,12 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 	if dn.PathPolicy.Spec.NewPlugin != nil {
 		tmpPath := dn.PathPolicy.Spec.NewPlugin()
 		if prov, ok := tmpPath.(contract.Provisioner); ok {
+			instID := resolveEnvelopeID(dn.PathPolicy.Envelope, 0)
 			pctx := contract.ProvisionContext{
 				Context:     context.Background(),
 				NetworkID:   netID,
-				InstanceID:  resolveEnvelopeID(dn.PathPolicy.Envelope, 0),
-				Logger:      events.PluginLogger(e.Logger, netID, dn.PathPolicy.Spec.Type, resolveEnvelopeID(dn.PathPolicy.Envelope, 0)),
+				InstanceID:  instID,
+				Logger:      withPluginLogger(netLogger, netID, dn.PathPolicy.Spec.Type, instID),
 				ResolvePath: resolvePath,
 			}
 			if err := prov.Provision(pctx, dn.PathPolicy.Config); err != nil {
@@ -294,9 +330,10 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 
 	// Provision codecs & services (codecs before services so services receive provisioned codecs).
 	type pendingSvc struct {
-		mountID string
-		dp      config.DecodedPlugin
-		codecs  []contract.ProtocolCodecPlugin
+		mount    config.ServiceMount
+		dp       config.DecodedPlugin
+		codecDPs []config.DecodedPlugin
+		codecs   []contract.ProtocolCodecPlugin
 	}
 	pendingServices := make([]pendingSvc, 0, len(dn.Services))
 	for _, ds := range dn.Services {
@@ -311,20 +348,22 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 				return nil, fmt.Errorf("runtime: plugin %q does not implement ProtocolCodecPlugin", cdp.Spec.Type)
 			}
 			codecs = append(codecs, cp)
-			trackBinder(cID, cp)
+			trackBinder(cdp.Spec.Type, cID, cp)
 		}
 		pendingServices = append(pendingServices, pendingSvc{
-			mountID: ds.Mount.ID,
-			dp:      ds.Service,
-			codecs:  codecs,
+			mount:    ds.Mount,
+			dp:       ds.Service,
+			codecDPs: slices.Clone(ds.Codecs),
+			codecs:   codecs,
 		})
 	}
 
 	// Provision inbound decorators, discovery, services, then inbound transports.
 	type pendingInbound struct {
-		mount      config.InboundMount
-		trDP       config.DecodedPlugin
-		decorators []contract.LinkDecoratorPlugin
+		mount        config.InboundMount
+		trDP         config.DecodedPlugin
+		decoratorDPs []config.DecodedPlugin
+		decorators   []contract.LinkDecoratorPlugin
 	}
 	pendingInbounds := make([]pendingInbound, 0, len(dn.Inbounds))
 	for _, di := range dn.Inbounds {
@@ -339,12 +378,13 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 				return nil, fmt.Errorf("runtime: plugin %q does not implement LinkDecoratorPlugin", ddp.Spec.Type)
 			}
 			decs = append(decs, dec)
-			trackBinder(dID, dec)
+			trackBinder(ddp.Spec.Type, dID, dec)
 		}
 		pendingInbounds = append(pendingInbounds, pendingInbound{
-			mount:      di.Mount,
-			trDP:       di.Transport,
-			decorators: decs,
+			mount:        di.Mount,
+			trDP:         di.Transport,
+			decoratorDPs: slices.Clone(di.Decorators),
+			decorators:   decs,
 		})
 	}
 
@@ -357,8 +397,8 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 		if !ok {
 			return nil, fmt.Errorf("runtime: plugin %q does not implement DiscoveryPlugin", ddp.Spec.Type)
 		}
-		rt.Discovery = append(rt.Discovery, mountedDiscovery{id: instID, plugin: disc})
-		trackBinder(instID, disc)
+		rt.Discovery = append(rt.Discovery, mountedDiscovery{id: instID, dp: ddp, plugin: disc})
+		trackBinder(ddp.Spec.Type, instID, disc)
 		if cp, ok := disc.(contract.ConnectorProvider); ok {
 			for _, cs := range ddp.Spec.Connectors {
 				if conn, ok := cp.Connector(cs.HandlerType); ok {
@@ -369,7 +409,7 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 	}
 
 	for i, ps := range pendingServices {
-		sInst, sID, err := provision(ps.dp, i, ps.mountID, ps.codecs)
+		sInst, sID, err := provision(ps.dp, i, ps.mount.ID, ps.codecs)
 		if err != nil {
 			return nil, err
 		}
@@ -378,11 +418,15 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 			return nil, fmt.Errorf("runtime: plugin %q does not implement ServicePlugin", ps.dp.Spec.Type)
 		}
 		rt.Services = append(rt.Services, mountedService{
-			id:      ps.mountID,
-			service: sp,
-			codecs:  ps.codecs,
+			id:        ps.mount.ID,
+			pluginID:  sID,
+			mount:     ps.mount,
+			serviceDP: ps.dp,
+			codecDPs:  ps.codecDPs,
+			service:   sp,
+			codecs:    ps.codecs,
 		})
-		trackBinder(sID, sp)
+		trackBinder(ps.dp.Spec.Type, sID, sp)
 	}
 
 	for i, pi := range pendingInbounds {
@@ -394,13 +438,16 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 		if !ok {
 			return nil, fmt.Errorf("runtime: plugin %q does not implement TransportListener", pi.trDP.Spec.Type)
 		}
-		rt.Inbounds = append(rt.Inbounds, mountedInbound{
-			id:         pi.mount.ID,
-			tags:       slices.Clone(pi.mount.Tags),
-			listener:   ln,
-			decorators: pi.decorators,
+		rt.Inbounds = append(rt.Inbounds, &mountedInbound{
+			id:           pi.mount.ID,
+			mount:        pi.mount,
+			transportDP:  pi.trDP,
+			decoratorDPs: pi.decoratorDPs,
+			tags:         slices.Clone(pi.mount.Tags),
+			listener:     ln,
+			decorators:   pi.decorators,
 		})
-		trackBinder(tID, ln)
+		trackBinder(pi.trDP.Spec.Type, tID, ln)
 	}
 
 	// Provision outbound decorators for Upstreams[].BootstrapCandidates and DialProfiles.
@@ -424,7 +471,7 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 					return nil, fmt.Errorf("runtime: plugin %q does not implement LinkDecoratorPlugin", decDP.Spec.Type)
 				}
 				decs = append(decs, dec)
-				trackBinder(dID, dec)
+				trackBinder(decDP.Spec.Type, dID, dec)
 			}
 			pu.Bootstrap = append(pu.Bootstrap, provisionedCandidate{
 				ID:           dc.Mount.ID,
@@ -457,7 +504,7 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 				return nil, fmt.Errorf("runtime: plugin %q does not implement LinkDecoratorPlugin", decDP.Spec.Type)
 			}
 			decs = append(decs, dec)
-			trackBinder(dID, dec)
+			trackBinder(decDP.Spec.Type, dID, dec)
 		}
 		rt.DialProfiles = append(rt.DialProfiles, provisionedDialProfile{
 			Profile:      ddp.Profile,
@@ -474,7 +521,7 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 		}
 		connInst := trSpec.NewPlugin()
 		rt.transportConns = append(rt.transportConns, connInst)
-		trackBinder(trSpec.Type, connInst)
+		trackBinder(trSpec.Type, trSpec.Type, connInst)
 		if cp, ok := connInst.(contract.ConnectorProvider); ok {
 			for _, cs := range trSpec.Connectors {
 				if conn, ok := cp.Connector(cs.HandlerType); ok {
@@ -486,7 +533,7 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 
 	// Step 3: BindNetworkHost on all HostBinder implementations.
 	for _, bp := range hostBinders {
-		bp.binder.BindNetworkHost(&boundNetworkHost{networkHost: rt.host, pluginID: bp.id})
+		bp.binder.BindNetworkHost(rt.newBoundHost(bp.pluginType, bp.id))
 	}
 
 	// Record packet socket configs for Start() creation after outbounds start.
@@ -496,35 +543,72 @@ func (e *EngineRuntime) provisionNetwork(dn config.DecodedNetwork, resolvePath f
 
 // Start starts all networks in order, rolling back previously started networks on failure.
 func (e *EngineRuntime) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	e.mu.Lock()
 	nets := slices.Clone(e.networkList)
 	e.StartedAt = time.Now()
+	runCtx, runCancel := context.WithCancel(ctx)
+	e.runCtx = runCtx
+	e.runCancel = runCancel
+	e.running = true
+	e.stopped = false
 	e.mu.Unlock()
+	e.stopping.Store(false)
+
+	if e.Logger != nil {
+		e.Logger.Info("engine starting", "networks", len(nets))
+	}
 
 	var started []*NetworkRuntime
 	for _, rt := range nets {
-		if err := rt.Start(ctx); err != nil {
+		if err := rt.Start(runCtx); err != nil {
+			if e.Logger != nil {
+				e.Logger.Error("engine failed to start network", "network_id", rt.ID, "err", err)
+			}
 			for i := len(started) - 1; i >= 0; i-- {
 				_ = started[i].Stop(context.Background())
 			}
+			runCancel()
+			e.mu.Lock()
+			e.running = false
+			e.mu.Unlock()
 			return err
 		}
 		started = append(started, rt)
+	}
+	if e.Logger != nil {
+		e.Logger.Info("engine started", "networks", len(nets))
 	}
 	return nil
 }
 
 // Stop gracefully stops all networks in reverse order within shutdownTimeout, then closes EventBus.
 func (e *EngineRuntime) Stop(ctx context.Context) error {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline && e.shutdownTimeout > 0 {
+	e.stopping.Store(true)
+	e.reloadMu.Lock()
+	e.mu.Lock()
+	st := e.shutdownTimeout
+	e.running = false
+	e.stopped = true
+	runCancel := e.runCancel
+	nets := slices.Clone(e.networkList)
+	e.mu.Unlock()
+	e.reloadMu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && st > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, e.shutdownTimeout)
+		ctx, cancel = context.WithTimeout(ctx, st)
 		defer cancel()
 	}
 
-	e.mu.Lock()
-	nets := slices.Clone(e.networkList)
-	e.mu.Unlock()
+	if e.Logger != nil {
+		e.Logger.Info("engine stopping", "networks", len(nets))
+	}
 
 	var firstErr error
 	for i := len(nets) - 1; i >= 0; i-- {
@@ -532,8 +616,14 @@ func (e *EngineRuntime) Stop(ctx context.Context) error {
 			firstErr = err
 		}
 	}
+	if runCancel != nil {
+		runCancel()
+	}
 	if e.Events != nil {
 		e.Events.Close()
+	}
+	if e.Logger != nil {
+		e.Logger.Info("engine stopped")
 	}
 	return firstErr
 }

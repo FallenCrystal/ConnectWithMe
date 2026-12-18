@@ -2,6 +2,8 @@ package contract
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -52,6 +54,19 @@ type NetworkHost interface {
 	OpenServiceChannel(ctx context.Context, req OpenServiceRequest) (Channel, error)
 }
 
+// JSONConnectorDialer is optionally implemented by NetworkHost so plugins (e.g. discovery.udp_punch)
+// can dial another plugin's CandidateConnector via JSON spec/local_options without importing
+// that plugin's Go package or referencing registry.Default().
+type JSONConnectorDialer interface {
+	DialConnectorJSON(ctx context.Context, handlerType string, target model.NodeID, specJSON, localOptionsJSON json.RawMessage) (RawLink, error)
+}
+
+// LocalEndpointRevoker is optionally implemented by NetworkHost to remove a previously
+// announced local endpoint when a dynamic listener stops or rebinds.
+type LocalEndpointRevoker interface {
+	RevokeLocalEndpoint(name string)
+}
+
 type SignalMessage struct {
 	From      model.NodeID // Filled by core from the authenticated session; cannot be spoofed
 	To        model.NodeID
@@ -82,6 +97,22 @@ const (
 	SessionClosed       SessionState = 4
 )
 
+// String returns the canonical snake_case string name for SessionState.
+func (s SessionState) String() string {
+	switch s {
+	case SessionEstablishing:
+		return "establishing"
+	case SessionActive:
+		return "active"
+	case SessionOrphaned:
+		return "orphaned"
+	case SessionClosed:
+		return "closed"
+	default:
+		return fmt.Sprintf("unknown(%d)", s)
+	}
+}
+
 type EventType string
 
 const (
@@ -94,8 +125,10 @@ const (
 	EventPrimaryChanged   EventType = "path.primary_changed"
 	EventObservedEndpoint EventType = "endpoint.observed" // Data: ObservedEndpointEvent
 	EventCandidates       EventType = "candidates.updated"
-	EventServiceCatalog   EventType = "services.updated"
-	EventAuthRejected     EventType = "auth.rejected" // Data: AuthRejectedEvent
+	EventServiceCatalog     EventType = "services.updated"
+	EventAuthRejected       EventType = "auth.rejected"        // Data: AuthRejectedEvent
+	EventConfigReloaded     EventType = "config.reloaded"      // Data: ConfigReloadedEvent
+	EventConfigReloadFailed EventType = "config.reload_failed" // Data: ConfigReloadFailedEvent
 )
 
 type RuntimeEvent struct {
@@ -119,4 +152,22 @@ type AuthRejectedEvent struct {
 	Direction model.LinkDirection `json:"direction"`
 	Code      string              `json:"code"`
 	Remote    model.EndpointDesc  `json:"remote"`
+}
+
+// ConfigReloadedEvent summarizes a committed live configuration reload.
+type ConfigReloadedEvent struct {
+	Generation        uint64   `json:"generation"`
+	Reason            string   `json:"reason"`
+	NetworksAdded     []string `json:"networks_added,omitempty"`
+	NetworksRemoved   []string `json:"networks_removed,omitempty"`
+	NetworksRestarted []string `json:"networks_restarted,omitempty"`
+	NetworksUpdated   []string `json:"networks_updated,omitempty"`
+	RevokedPeers      []string `json:"revoked_peers,omitempty"`
+	LogLevelChanged   bool     `json:"log_level_changed,omitempty"`
+}
+
+// ConfigReloadFailedEvent reports a rejected or failed configuration reload attempt.
+type ConfigReloadFailedEvent struct {
+	Reason string `json:"reason"`
+	Error  string `json:"error"`
 }
