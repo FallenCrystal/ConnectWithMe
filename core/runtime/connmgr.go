@@ -542,10 +542,18 @@ func (cm *ConnectionManager) handleEvent(ev contract.RuntimeEvent) {
 					key := cm.targetKeyForPeerLocked(ev.Peer)
 					if key != "" {
 						ts := cm.getOrCreateTargetLocked(key)
-						cd := ts.candCooldown[candID]
-						cd.failures++
-						cd.nextRetryAt = now.Add(cm.cooldownDelay(cd.failures))
-						ts.candCooldown[candID] = cd
+						if reason == "pruned" {
+							// Healthy standby link voluntarily pruned by path policy: flat recheck cooldown, no failure escalation (03 §5.3 #4, 04 §3.6).
+							ts.candCooldown[candID] = cooldownState{
+								failures:    0,
+								nextRetryAt: now.Add(cm.recheckInterval),
+							}
+						} else {
+							cd := ts.candCooldown[candID]
+							cd.failures++
+							cd.nextRetryAt = now.Add(cm.cooldownDelay(cd.failures))
+							ts.candCooldown[candID] = cd
+						}
 						delete(ts.triedOnSession, candID)
 					}
 				}
@@ -734,6 +742,7 @@ func (cm *ConnectionManager) scheduleOnce(now time.Time) time.Time {
 			liveCandIDs = liveLinkCandidateIDs(sess)
 		}
 
+		prevState := ts.lastState
 		if curSID != ts.lastSessionID {
 			ts.lastSessionID = curSID
 			ts.triedOnSession = make(map[string]bool)
@@ -744,9 +753,10 @@ func (cm *ConnectionManager) scheduleOnce(now time.Time) time.Time {
 			ts.nextRoundDialAt = time.Time{}
 			ts.nextStaggerAt = time.Time{}
 			ts.sessionNonce = ""
+			prevState = 0
 		}
 
-		if curState == contract.SessionOrphaned && ts.lastState != contract.SessionOrphaned {
+		if curState == contract.SessionOrphaned && prevState != contract.SessionOrphaned {
 			// Entering Orphaned: immediately re-dial all candidates via bind_session (03 §5.3 #3).
 			ts.triedOnSession = make(map[string]bool)
 			ts.candCooldown = make(map[string]cooldownState)
@@ -755,13 +765,21 @@ func (cm *ConnectionManager) scheduleOnce(now time.Time) time.Time {
 			ts.roundBackoff = 0
 			ts.nextRoundDialAt = time.Time{}
 		}
+		if curState == contract.SessionActive && prevState != contract.SessionActive {
+			// Entering Active: stagger the first supplementary dial by dial_stagger (03 §5.3 #2).
+			ts.nextStaggerAt = now.Add(cm.dialStagger)
+		}
 		ts.lastState = curState
 
 		// Clear expired cooldown windows while preserving failures count for exponential backoff.
 		for cid, cd := range ts.candCooldown {
 			if !cd.nextRetryAt.IsZero() && !now.Before(cd.nextRetryAt) {
-				cd.nextRetryAt = time.Time{}
-				ts.candCooldown[cid] = cd
+				if cd.failures == 0 {
+					delete(ts.candCooldown, cid)
+				} else {
+					cd.nextRetryAt = time.Time{}
+					ts.candCooldown[cid] = cd
+				}
 				delete(ts.triedOnSession, cid)
 			}
 		}

@@ -201,23 +201,28 @@ func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.Packet
 		if bindIP.IsValid() {
 			bind = net.JoinHostPort(bindIP.String(), "0")
 		} else {
-			bind = "0.0.0.0:0"
+			bind = ":0"
 		}
 	}
 
-	udpAddr, err := net.ResolveUDPAddr("udp", bind)
+	listenNet, normBind := selectListenUDPNetwork(bind)
+	udpAddr, err := net.ResolveUDPAddr(listenNet, normBind)
 	if err != nil {
 		if logger != nil {
-			logger.Debug("outbound.direct resolve udp bind failed", "local", bind, "err", err)
+			logger.Debug("outbound.direct resolve udp bind failed", "local", bind, "network", listenNet, "err", err)
 		}
 		return nil, fmt.Errorf("outbound.direct: resolve udp bind %q: %w", bind, err)
 	}
-	conn, err := net.ListenUDP("udp", udpAddr)
+	conn, err := net.ListenUDP(listenNet, udpAddr)
 	if err != nil {
 		if logger != nil {
-			logger.Debug("outbound.direct listen udp failed", "local", bind, "err", err)
+			logger.Debug("outbound.direct listen udp failed", "local", bind, "network", listenNet, "err", err)
 		}
 		return nil, fmt.Errorf("outbound.direct: listen udp %q: %w", bind, err)
+	}
+
+	if err := disableUDPConnReset(conn); err != nil && logger != nil {
+		logger.Warn("failed to disable UDP SIO_UDP_CONNRESET", "local", bind, "err", err)
 	}
 
 	if cfg.SocketBuffer > 0 {
@@ -231,13 +236,16 @@ func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.Packet
 	}
 
 	localAP := addrPortFromNetAddr(conn.LocalAddr())
+	family := detectSocketFamily(conn, listenNet, localAP)
 	localEP := model.EndpointDesc{Kind: model.EndpointKindIP, Value: localAP.String(), Transport: "udp"}
 	if logger != nil {
-		logger.Debug("outbound.direct listening udp packet socket", "local", localEP.String())
+		logger.Debug("outbound.direct listening udp packet socket", "local", localEP.String(), "family", family.String())
 	}
 	return &udpPacketSocket{
-		conn:    conn,
-		localEP: localEP,
+		conn:           conn,
+		localEP:        localEP,
+		family:         family,
+		resolveUDPAddr: net.ResolveUDPAddr,
 	}, nil
 }
 
@@ -258,9 +266,98 @@ func (a PacketAddr) Endpoint() model.EndpointDesc {
 	}
 }
 
+type udpSocketFamily uint8
+
+const (
+	socketFamilyDualStack udpSocketFamily = iota
+	socketFamilyIPv4
+	socketFamilyIPv6
+)
+
+func (f udpSocketFamily) resolveNetwork() string {
+	switch f {
+	case socketFamilyIPv4:
+		return "udp4"
+	case socketFamilyIPv6:
+		return "udp6"
+	default:
+		return "udp"
+	}
+}
+
+func (f udpSocketFamily) String() string {
+	switch f {
+	case socketFamilyIPv4:
+		return "udp4"
+	case socketFamilyIPv6:
+		return "udp6"
+	default:
+		return "dual"
+	}
+}
+
+func (f udpSocketFamily) accepts(addr netip.Addr) bool {
+	switch f {
+	case socketFamilyIPv4:
+		return addr.Is4()
+	case socketFamilyIPv6:
+		return addr.Is6()
+	default:
+		return addr.IsValid()
+	}
+}
+
+func selectListenUDPNetwork(bind string) (network string, normBind string) {
+	host, port, err := net.SplitHostPort(bind)
+	if err != nil || host == "" {
+		return "udp", bind
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		// Hostname (e.g. "localhost"): let the OS resolver choose and detect family after bind.
+		return "udp", bind
+	}
+	if ip.Is4In6() {
+		return "udp4", net.JoinHostPort(ip.Unmap().String(), port)
+	}
+	if ip.Is4() {
+		return "udp4", bind
+	}
+	if ip.Is6() && !ip.IsUnspecified() {
+		return "udp6", bind
+	}
+	// Wildcard IPv6 ("[::]:port"): request dual-stack ("udp") and inspect IPV6_V6ONLY after bind.
+	return "udp", bind
+}
+
+func detectSocketFamily(conn *net.UDPConn, listenNet string, localAP netip.AddrPort) udpSocketFamily {
+	switch listenNet {
+	case "udp4":
+		return socketFamilyIPv4
+	case "udp6":
+		return socketFamilyIPv6
+	}
+	addr := localAP.Addr()
+	if addr.Is4() {
+		return socketFamilyIPv4
+	}
+	if addr.Is6() {
+		if !addr.IsUnspecified() {
+			return socketFamilyIPv6
+		}
+		if v6only, err := isSocketIPv6Only(conn); err == nil && v6only {
+			return socketFamilyIPv6
+		}
+		return socketFamilyDualStack
+	}
+	return socketFamilyDualStack
+}
+
 type udpPacketSocket struct {
-	conn    *net.UDPConn
-	localEP model.EndpointDesc
+	conn           *net.UDPConn
+	localEP        model.EndpointDesc
+	family         udpSocketFamily
+	resolveUDPAddr func(network, address string) (*net.UDPAddr, error)
 }
 
 func (s *udpPacketSocket) ReadFrom(p []byte) (int, contract.PacketAddr, error) {
@@ -295,17 +392,32 @@ func (s *udpPacketSocket) ResolveAddr(ep model.EndpointDesc) (contract.PacketAdd
 		if !ok {
 			return nil, fmt.Errorf("outbound.direct: invalid ip:port endpoint %q", ep.Value)
 		}
-		return PacketAddr{AddrPort: netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())}, nil
+		addr := ap.Addr().Unmap()
+		if !s.family.accepts(addr) {
+			return nil, fmt.Errorf("outbound.direct: endpoint %q incompatible with %s UDP socket %s", ep.Value, s.family.String(), s.localEP.Value)
+		}
+		return PacketAddr{AddrPort: netip.AddrPortFrom(addr, ap.Port())}, nil
 	case model.EndpointKindHostPort:
-		ua, err := net.ResolveUDPAddr("udp", ep.Value)
+		resolveFn := s.resolveUDPAddr
+		if resolveFn == nil {
+			resolveFn = net.ResolveUDPAddr
+		}
+		ua, err := resolveFn(s.family.resolveNetwork(), ep.Value)
 		if err != nil {
-			return nil, fmt.Errorf("outbound.direct: resolve udp endpoint %q: %w", ep.Value, err)
+			return nil, fmt.Errorf("outbound.direct: resolve udp endpoint %q (%s): %w", ep.Value, s.family.resolveNetwork(), err)
 		}
 		ip, ok := netip.AddrFromSlice(ua.IP)
 		if !ok {
 			return nil, fmt.Errorf("outbound.direct: invalid resolved IP for %q", ep.Value)
 		}
-		return PacketAddr{AddrPort: netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port))}, nil
+		ip = ip.Unmap()
+		if ua.Zone != "" {
+			ip = ip.WithZone(ua.Zone)
+		}
+		if !s.family.accepts(ip) {
+			return nil, fmt.Errorf("outbound.direct: resolved endpoint %q (%s) incompatible with %s UDP socket %s", ep.Value, ip.String(), s.family.String(), s.localEP.Value)
+		}
+		return PacketAddr{AddrPort: netip.AddrPortFrom(ip, uint16(ua.Port))}, nil
 	default:
 		return nil, fmt.Errorf("outbound.direct: unsupported endpoint kind %q", ep.Kind)
 	}
@@ -326,7 +438,11 @@ func (s *udpPacketSocket) Close() error {
 func addrPortFromNetAddr(addr net.Addr) netip.AddrPort {
 	if ua, ok := addr.(*net.UDPAddr); ok {
 		if ip, ok2 := netip.AddrFromSlice(ua.IP); ok2 {
-			return netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port))
+			ip = ip.Unmap()
+			if ua.Zone != "" {
+				ip = ip.WithZone(ua.Zone)
+			}
+			return netip.AddrPortFrom(ip, uint16(ua.Port))
 		}
 	}
 	if ap, err := netip.ParseAddrPort(addr.String()); err == nil {

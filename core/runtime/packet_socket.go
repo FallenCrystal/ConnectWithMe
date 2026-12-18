@@ -1,13 +1,16 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"ConnectWithMe/core/contract"
@@ -19,6 +22,11 @@ const (
 	// DefaultSubscriptionQueueDepth is the bounded per-subscription packet queue depth (05 §0.2).
 	DefaultSubscriptionQueueDepth = 1024
 	maxDatagramReadBytes          = 65536
+
+	maxImmediateTransientReadErrors = 16
+	maxConsecutiveFatalReadErrors   = 8
+	transientReadSpinBackoff        = 5 * time.Millisecond
+	fatalReadRetryBackoff           = 5 * time.Millisecond
 )
 
 type queuedPacket struct {
@@ -43,6 +51,7 @@ type SharedPacketSocket struct {
 
 	unmatchedLogLimit *events.RateLimiter
 	overflowLogLimit  *events.RateLimiter
+	readErrLogLimit   *events.RateLimiter
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -68,6 +77,7 @@ func newSharedPacketSocketWithLogger(id string, raw contract.PacketSocket, logge
 		attachments:       make(map[string]any),
 		unmatchedLogLimit: events.NewRateLimiter(events.DefaultRateLimitInterval),
 		overflowLogLimit:  events.NewRateLimiter(events.DefaultRateLimitInterval),
+		readErrLogLimit:   events.NewRateLimiter(events.DefaultRateLimitInterval),
 		closedCh:          make(chan struct{}),
 	}
 	s.wg.Add(1)
@@ -175,20 +185,132 @@ func (s *SharedPacketSocket) unsubscribe(target *packetSubscription) {
 	s.mu.Unlock()
 }
 
+func isClosedPacketReadError(err error) bool {
+	return errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, contract.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, context.Canceled)
+}
+
+func isTransientPacketReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var tempErr interface{ Temporary() bool }
+	if errors.As(err, &tempErr) && tempErr.Temporary() {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.ECONNRESET,
+			syscall.ECONNREFUSED,
+			syscall.EHOSTUNREACH,
+			syscall.ENETUNREACH,
+			syscall.EMSGSIZE,
+			syscall.EINTR,
+			syscall.EAGAIN,
+			syscall.ENOBUFS,
+			syscall.ENETRESET,
+			syscall.ECONNABORTED,
+			syscall.EHOSTDOWN,
+			syscall.ENETDOWN:
+			return true
+		}
+		if errno == syscall.EWOULDBLOCK {
+			return true
+		}
+		// Windows Winsock transient UDP receive errors (raw syscall.Errno codes do not overlap POSIX errnos).
+		switch uintptr(errno) {
+		case 1234, // ERROR_PORT_UNREACHABLE
+			10004, // WSAEINTR
+			10035, // WSAEWOULDBLOCK
+			10040, // WSAEMSGSIZE
+			10050, // WSAENETDOWN
+			10051, // WSAENETUNREACH
+			10052, // WSAENETRESET
+			10053, // WSAECONNABORTED
+			10054, // WSAECONNRESET
+			10055, // WSAENOBUFS
+			10060, // WSAETIMEDOUT
+			10061, // WSAECONNREFUSED
+			10064, // WSAEHOSTDOWN
+			10065: // WSAEHOSTUNREACH
+			return true
+		}
+	}
+	return false
+}
+
+func (s *SharedPacketSocket) sleepWhileOpen(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-s.closedCh:
+		return false
+	case <-timer.C:
+		return !s.closed.Load()
+	}
+}
+
 func (s *SharedPacketSocket) readLoop() {
 	defer s.wg.Done()
 	buf := make([]byte, maxDatagramReadBytes)
+	consecutiveTransient := 0
+	consecutiveFatal := 0
 	for {
 		n, from, err := s.raw.ReadFrom(buf)
 		if err != nil {
-			if s.closed.Load() || errors.Is(err, net.ErrClosed) || errors.Is(err, contract.ErrClosed) {
+			if s.closed.Load() || isClosedPacketReadError(err) {
+				return
+			}
+			if isTransientPacketReadError(err) {
+				consecutiveFatal = 0
+				consecutiveTransient++
+				if s.logger != nil {
+					if emit, sup := s.readErrLogLimit.Allow(time.Now()); emit {
+						s.logger.Warn("transient read error on shared packet socket; continuing",
+							"err", err,
+							"suppressed", sup)
+					}
+				}
+				if consecutiveTransient > maxImmediateTransientReadErrors {
+					if !s.sleepWhileOpen(transientReadSpinBackoff) {
+						return
+					}
+				}
+				continue
+			}
+
+			consecutiveTransient = 0
+			consecutiveFatal++
+			if consecutiveFatal >= maxConsecutiveFatalReadErrors {
+				if s.logger != nil {
+					s.logger.Error("shared packet socket read loop terminated unexpectedly",
+						"err", err,
+						"consecutive_errors", consecutiveFatal)
+				}
 				return
 			}
 			if s.logger != nil {
-				s.logger.Error("shared packet socket read loop terminated unexpectedly", "err", err)
+				if emit, sup := s.readErrLogLimit.Allow(time.Now()); emit {
+					s.logger.Warn("read error on shared packet socket; retrying",
+						"err", err,
+						"consecutive_errors", consecutiveFatal,
+						"suppressed", sup)
+				}
 			}
-			return
+			if !s.sleepWhileOpen(fatalReadRetryBackoff) {
+				return
+			}
+			continue
 		}
+		consecutiveTransient = 0
+		consecutiveFatal = 0
 		if n < 0 {
 			continue
 		}

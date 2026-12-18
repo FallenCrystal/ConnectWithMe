@@ -2,21 +2,38 @@ package udpforward
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"ConnectWithMe/core/contract"
+	"ConnectWithMe/core/events"
 	"ConnectWithMe/core/model"
 	"ConnectWithMe/core/schema"
 )
 
-const clientQueueDepth = 64
+const (
+	clientQueueDepth                = 64
+	maxImmediateTransientReadErrors = 16
+	maxConsecutiveFatalReadErrors   = 8
+	transientReadSpinBackoff        = 5 * time.Millisecond
+	fatalReadRetryBackoff           = 5 * time.Millisecond
+)
+
+type udpPacketConn interface {
+	LocalAddr() net.Addr
+	ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error)
+	Close() error
+}
 
 func schemaDurationDefault() schema.Duration {
 	return schema.Duration(defaultIdleTimeout)
@@ -68,8 +85,9 @@ type ImportPlugin struct {
 
 	listenOnce sync.Once
 	listenErr  error
-	pc         *net.UDPConn
+	pc         udpPacketConn
 	announced  bool
+	listenUDP  func(listenAddr string) (udpPacketConn, error) // optional test seam
 
 	runCtx context.Context
 	cancel context.CancelFunc
@@ -257,18 +275,35 @@ func (p *ImportPlugin) ensureListening() error {
 		h := p.host
 		logger := p.logger
 		runCtx := p.runCtx
+		listenFn := p.listenUDP
 
-		udpAddr, err := net.ResolveUDPAddr("udp", cfg.Listen)
-		if err != nil {
-			p.listenErr = err
-			p.mu.Unlock()
-			return
-		}
-		pc, err := net.ListenUDP("udp", udpAddr)
-		if err != nil {
-			p.listenErr = err
-			p.mu.Unlock()
-			return
+		var pc udpPacketConn
+		var err error
+		if listenFn != nil {
+			pc, err = listenFn(cfg.Listen)
+			if err != nil {
+				p.listenErr = err
+				p.mu.Unlock()
+				return
+			}
+		} else {
+			udpAddr, rErr := net.ResolveUDPAddr("udp", cfg.Listen)
+			if rErr != nil {
+				p.listenErr = rErr
+				p.mu.Unlock()
+				return
+			}
+			rawPC, lErr := net.ListenUDP("udp", udpAddr)
+			if lErr != nil {
+				p.listenErr = lErr
+				p.mu.Unlock()
+				return
+			}
+			if optErr := disableUDPConnReset(rawPC); optErr != nil && logger != nil {
+				logger.Warn("service.udp_import failed to disable SIO_UDP_CONNRESET",
+					"service_id", cfg.ServiceID, "local", cfg.Listen, "err", optErr)
+			}
+			pc = rawPC
 		}
 		p.pc = pc
 		p.announced = true
@@ -300,10 +335,85 @@ func (p *ImportPlugin) ensureListening() error {
 	return p.listenErr
 }
 
-func (p *ImportPlugin) readLoop(ctx context.Context, pc *net.UDPConn) {
+func isClosedUDPReadError(err error) bool {
+	return errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, contract.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, context.Canceled)
+}
+
+func isTransientUDPReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var tempErr interface{ Temporary() bool }
+	if errors.As(err, &tempErr) && tempErr.Temporary() {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.ECONNRESET,
+			syscall.ECONNREFUSED,
+			syscall.EHOSTUNREACH,
+			syscall.ENETUNREACH,
+			syscall.EMSGSIZE,
+			syscall.EINTR,
+			syscall.EAGAIN,
+			syscall.ENOBUFS,
+			syscall.ENETRESET,
+			syscall.ECONNABORTED,
+			syscall.EHOSTDOWN,
+			syscall.ENETDOWN:
+			return true
+		}
+		if errno == syscall.EWOULDBLOCK {
+			return true
+		}
+		// Windows Winsock transient UDP receive errors.
+		switch uintptr(errno) {
+		case 1234, // ERROR_PORT_UNREACHABLE
+			10004, // WSAEINTR
+			10035, // WSAEWOULDBLOCK
+			10040, // WSAEMSGSIZE
+			10050, // WSAENETDOWN
+			10051, // WSAENETUNREACH
+			10052, // WSAENETRESET
+			10053, // WSAECONNABORTED
+			10054, // WSAECONNRESET
+			10055, // WSAENOBUFS
+			10060, // WSAETIMEDOUT
+			10061, // WSAECONNREFUSED
+			10064, // WSAEHOSTDOWN
+			10065: // WSAEHOSTUNREACH
+			return true
+		}
+	}
+	return false
+}
+
+func waitCtxBackoff(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
+}
+
+func (p *ImportPlugin) readLoop(ctx context.Context, pc udpPacketConn) {
 	defer p.wg.Done()
 	localAddr := pc.LocalAddr().String()
 	buf := make([]byte, maxUDPPacketSize)
+	readErrLogLimit := events.NewRateLimiter(events.DefaultRateLimitInterval)
+	consecutiveTransient := 0
+	consecutiveFatal := 0
 	for {
 		n, clientAddr, err := pc.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -312,10 +422,63 @@ func (p *ImportPlugin) readLoop(ctx context.Context, pc *net.UDPConn) {
 			logger := p.logger
 			serviceID := p.cfg.ServiceID
 			p.mu.Unlock()
-			if !stopped && ctx.Err() == nil && logger != nil {
-				logger.Warn("service.udp_import read failed", "service_id", serviceID, "local", localAddr, "err", err)
+			if stopped || ctx.Err() != nil || isClosedUDPReadError(err) {
+				if !stopped && ctx.Err() == nil && logger != nil {
+					logger.Warn("service.udp_import read failed", "service_id", serviceID, "local", localAddr, "err", err)
+				}
+				return
 			}
-			return
+			if isTransientUDPReadError(err) {
+				consecutiveFatal = 0
+				consecutiveTransient++
+				if logger != nil {
+					if emit, sup := readErrLogLimit.Allow(time.Now()); emit {
+						logger.Warn("service.udp_import transient read error; continuing",
+							"service_id", serviceID,
+							"local", localAddr,
+							"err", err,
+							"suppressed", sup)
+					}
+				}
+				if consecutiveTransient > maxImmediateTransientReadErrors {
+					if !waitCtxBackoff(ctx, transientReadSpinBackoff) {
+						return
+					}
+				}
+				continue
+			}
+
+			consecutiveTransient = 0
+			consecutiveFatal++
+			if consecutiveFatal >= maxConsecutiveFatalReadErrors {
+				if logger != nil {
+					logger.Error("service.udp_import read loop terminated after consecutive fatal errors",
+						"service_id", serviceID,
+						"local", localAddr,
+						"consecutive_errors", consecutiveFatal,
+						"err", err)
+				}
+				return
+			}
+			if logger != nil {
+				if emit, sup := readErrLogLimit.Allow(time.Now()); emit {
+					logger.Warn("service.udp_import read error; retrying",
+						"service_id", serviceID,
+						"local", localAddr,
+						"consecutive_errors", consecutiveFatal,
+						"err", err,
+						"suppressed", sup)
+				}
+			}
+			if !waitCtxBackoff(ctx, fatalReadRetryBackoff) {
+				return
+			}
+			continue
+		}
+		consecutiveTransient = 0
+		consecutiveFatal = 0
+		if n < 0 {
+			continue
 		}
 
 		p.clientsMu.Lock()
@@ -374,7 +537,7 @@ func (p *ImportPlugin) removeClientSession(sess *udpClientSession) {
 	}
 }
 
-func (p *ImportPlugin) runClientSession(sess *udpClientSession, pc *net.UDPConn) {
+func (p *ImportPlugin) runClientSession(sess *udpClientSession, pc udpPacketConn) {
 	defer p.wg.Done()
 	defer sess.cancel()
 

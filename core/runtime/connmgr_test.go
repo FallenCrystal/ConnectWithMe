@@ -793,3 +793,246 @@ func TestConnMgr_EnsureSessionCancelCleansOnDemandAndSessionDownCleansLinkCands(
 		t.Fatalf("expected linkCands/linkSessions/sessionLinks cleaned on EventSessionDown")
 	}
 }
+
+func TestConnMgr_EventLinkDownPrunedVsDeadCooldown(t *testing.T) {
+	nodeLocal := model.PeerIdentity{NodeID: "n_aaaaaaaaaaaaaaaaaaaaaaaa"}
+	nodePeer := model.PeerIdentity{NodeID: "n_bbbbbbbbbbbbbbbbbbbbbbbb"}
+	recheck := 50 * time.Millisecond
+
+	rt := NewNetworkRuntime(NetworkRuntimeConfig{
+		ID:   "cooldown_net",
+		Auth: &mockAuthPlugin{typ: "auth.mock", local: nodeLocal},
+		ConnectionCfg: config.ConnectionConfig{
+			CandidateRecheckInterval: schema.Duration(recheck),
+		},
+		Upstreams: []provisionedUpstream{{
+			ID:         "up1",
+			TargetNode: nodePeer.NodeID,
+			Bootstrap: []provisionedCandidate{
+				{ID: "cand-pruned", HandlerType: "transport.mock", Priority: 100},
+				{ID: "cand-dead", HandlerType: "transport.mock", Priority: 90},
+			},
+		}},
+	})
+	cm := NewConnectionManager(rt)
+	cm.ctx, cm.cancel = context.WithCancel(context.Background())
+	cm.mu.Lock()
+	cm.running = true
+	cm.mu.Unlock()
+	defer cm.cancel()
+
+	rt.sessionsMu.Lock()
+	sess, err := rt.newPeerSessionLocked(nodePeer, true, "nonce1", model.SessionID{9, 8, 7})
+	rt.sessionsMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.mu.Lock()
+	sess.State = contract.SessionActive
+	sess.mu.Unlock()
+
+	ts := cm.getOrCreateTargetLocked("up:up1")
+	ts.lastSessionID = sess.SessionID
+	ts.lastState = contract.SessionActive
+
+	// Repeated "pruned" events must apply flat recheckInterval with failures == 0 (no exponential backoff).
+	for i := 1; i <= 3; i++ {
+		lid := model.LinkID(100 + i)
+		cm.mu.Lock()
+		cm.linkCands[lid] = "cand-pruned"
+		cm.linkSessions[lid] = sess.SessionID
+		cm.sessionLinks[sess.SessionID] = append(cm.sessionLinks[sess.SessionID], lid)
+		ts.triedOnSession["cand-pruned"] = true
+		cm.mu.Unlock()
+
+		before := time.Now()
+		cm.handleEvent(contract.RuntimeEvent{
+			Type:   contract.EventLinkDown,
+			Peer:   nodePeer.NodeID,
+			LinkID: lid,
+			Data:   "pruned",
+		})
+		after := time.Now()
+
+		cm.mu.Lock()
+		cd := ts.candCooldown["cand-pruned"]
+		tried := ts.triedOnSession["cand-pruned"]
+		cm.mu.Unlock()
+
+		if cd.failures != 0 {
+			t.Fatalf("prune #%d: expected failures=0, got %d", i, cd.failures)
+		}
+		if tried {
+			t.Fatalf("prune #%d: expected triedOnSession cleared", i)
+		}
+		if cd.nextRetryAt.Before(before.Add(recheck)) || cd.nextRetryAt.After(after.Add(recheck+5*time.Millisecond)) {
+			t.Fatalf("prune #%d: expected flat cooldown ~%v, got %v", i, recheck, cd.nextRetryAt.Sub(before))
+		}
+	}
+
+	// After the pruned cooldown expires, scheduleOnce removes the zero-failure entry cleanly.
+	cm.mu.Lock()
+	expiredAt := ts.candCooldown["cand-pruned"].nextRetryAt.Add(time.Millisecond)
+	ts.nextStaggerAt = expiredAt.Add(time.Hour) // prevent actual dial launch during check
+	cm.mu.Unlock()
+	cm.scheduleOnce(expiredAt)
+
+	cm.mu.Lock()
+	_, stillPresent := ts.candCooldown["cand-pruned"]
+	cm.mu.Unlock()
+	if stillPresent {
+		t.Fatal("expected zero-failure pruned cooldown entry to be removed after expiry")
+	}
+
+	// Repeated "dead" events MUST escalate failures and exponential backoff (1x, 2x, 4x).
+	wantMult := []int{1, 2, 4}
+	for i, mult := range wantMult {
+		lid := model.LinkID(200 + i)
+		cm.mu.Lock()
+		cm.linkCands[lid] = "cand-dead"
+		cm.linkSessions[lid] = sess.SessionID
+		cm.sessionLinks[sess.SessionID] = append(cm.sessionLinks[sess.SessionID], lid)
+		ts.triedOnSession["cand-dead"] = true
+		cm.mu.Unlock()
+
+		before := time.Now()
+		cm.handleEvent(contract.RuntimeEvent{
+			Type:   contract.EventLinkDown,
+			Peer:   nodePeer.NodeID,
+			LinkID: lid,
+			Data:   "dead",
+		})
+		after := time.Now()
+
+		cm.mu.Lock()
+		cd := ts.candCooldown["cand-dead"]
+		cm.mu.Unlock()
+
+		if cd.failures != i+1 {
+			t.Fatalf("dead #%d: expected failures=%d, got %d", i+1, i+1, cd.failures)
+		}
+		wantDelay := recheck * time.Duration(mult)
+		if cd.nextRetryAt.Before(before.Add(wantDelay)) || cd.nextRetryAt.After(after.Add(wantDelay+5*time.Millisecond)) {
+			t.Fatalf("dead #%d: expected backoff ~%v, got %v", i+1, wantDelay, cd.nextRetryAt.Sub(before))
+		}
+	}
+}
+
+func TestConnMgr_ActiveSuppInitialStaggerOnEnterActive(t *testing.T) {
+	nodeLocal := model.PeerIdentity{NodeID: "n_aaaaaaaaaaaaaaaaaaaaaaaa"}
+	nodePeer := model.PeerIdentity{NodeID: "n_bbbbbbbbbbbbbbbbbbbbbbbb"}
+	stagger := 80 * time.Millisecond
+
+	rt := NewNetworkRuntime(NetworkRuntimeConfig{
+		ID:   "stagger_net",
+		Auth: &mockAuthPlugin{typ: "auth.mock", local: nodeLocal},
+		ConnectionCfg: config.ConnectionConfig{
+			MaxConcurrentDials: 4,
+			DialStagger:        schema.Duration(stagger),
+		},
+		Upstreams: []provisionedUpstream{{
+			ID:         "up1",
+			TargetNode: nodePeer.NodeID,
+			Bootstrap: []provisionedCandidate{
+				{ID: "supp-1", HandlerType: "transport.mock", Priority: 100},
+				{ID: "supp-2", HandlerType: "transport.mock", Priority: 90},
+			},
+		}},
+	})
+
+	cm := NewConnectionManager(rt)
+	cm.ctx, cm.cancel = context.WithCancel(context.Background())
+	cm.mu.Lock()
+	cm.running = true
+	cm.mu.Unlock()
+	defer func() {
+		cm.cancel()
+		cm.wg.Wait()
+	}()
+
+	// Seed a newly Active session (ts has not seen this SessionID/SessionActive yet).
+	rt.sessionsMu.Lock()
+	sess, err := rt.newPeerSessionLocked(nodePeer, true, "nonce-stagger", model.SessionID{4, 5, 6})
+	rt.sessionsMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.mu.Lock()
+	sess.State = contract.SessionActive
+	sess.mu.Unlock()
+
+	var callMu sync.Mutex
+	var calls []time.Time
+	rt.RegisterConnector("transport.mock", funcConnector{
+		fn: func(_ context.Context, _ model.NodeID, _ any, _ any) (contract.RawLink, error) {
+			callMu.Lock()
+			calls = append(calls, time.Now())
+			callMu.Unlock()
+			return nil, errors.New("intentional stub failure")
+		},
+	})
+
+	t0 := time.Now()
+
+	// 1. Entering SessionActive at t0 must NOT dial immediately; must wait dial_stagger.
+	wake0 := cm.scheduleOnce(t0)
+	cm.wg.Wait()
+	if !wake0.Equal(t0.Add(stagger)) {
+		t.Fatalf("wake0 = %v, want %v", wake0, t0.Add(stagger))
+	}
+	callMu.Lock()
+	n0 := len(calls)
+	callMu.Unlock()
+	if n0 != 0 {
+		t.Fatalf("expected 0 supplementary dials immediately upon entering SessionActive, got %d", n0)
+	}
+
+	// 2. Halfway through dial_stagger: still 0 dials.
+	wakeHalf := cm.scheduleOnce(t0.Add(stagger / 2))
+	cm.wg.Wait()
+	if !wakeHalf.Equal(t0.Add(stagger)) {
+		t.Fatalf("wakeHalf = %v, want %v", wakeHalf, t0.Add(stagger))
+	}
+	callMu.Lock()
+	nHalf := len(calls)
+	callMu.Unlock()
+	if nHalf != 0 {
+		t.Fatalf("expected 0 supplementary dials before dial_stagger elapsed, got %d", nHalf)
+	}
+
+	// 3. At t0 + stagger: exactly 1 supplementary dial (supp-1) launches; next stagger is t0 + 2*stagger.
+	wake1 := cm.scheduleOnce(t0.Add(stagger))
+	cm.wg.Wait()
+	if !wake1.Equal(t0.Add(2 * stagger)) {
+		t.Fatalf("wake1 = %v, want %v", wake1, t0.Add(2*stagger))
+	}
+	callMu.Lock()
+	n1 := len(calls)
+	callMu.Unlock()
+	if n1 != 1 {
+		t.Fatalf("expected 1 supplementary dial at t0+stagger, got %d", n1)
+	}
+
+	// 4. At t0 + 2*stagger: 2nd supplementary dial (supp-2) launches.
+	cm.scheduleOnce(t0.Add(2 * stagger))
+	cm.wg.Wait()
+	callMu.Lock()
+	n2 := len(calls)
+	callMu.Unlock()
+	if n2 != 2 {
+		t.Fatalf("expected 2 supplementary dials at t0+2*stagger, got %d", n2)
+	}
+
+	// 5. Transitioning to SessionOrphaned must dial ALL candidates IMMEDIATELY without stagger!
+	sess.mu.Lock()
+	sess.State = contract.SessionOrphaned
+	sess.mu.Unlock()
+	cm.scheduleOnce(t0.Add(2*stagger + time.Millisecond))
+	cm.wg.Wait()
+	callMu.Lock()
+	nOrph := len(calls)
+	callMu.Unlock()
+	if nOrph != 4 {
+		t.Fatalf("expected SessionOrphaned to immediately dial both candidates (total 4), got %d", nOrph)
+	}
+}
