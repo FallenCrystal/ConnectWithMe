@@ -10,6 +10,7 @@ require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/spf13/cobra v1.10.2
 	github.com/tailscale/hujson v0.0.0-20261214173757-8cf2fc3ee7af
+	github.com/tetratelabs/wazero v1.12.0
 	github.com/xtaci/kcp-go/v5 v5.7.2
 	golang.org/x/crypto v0.58.0
 	golang.org/x/sys v0.49.0
