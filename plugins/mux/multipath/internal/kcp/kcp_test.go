@@ -203,6 +203,21 @@ func TestMTUBoundsAndReserveBytes(t *testing.T) {
 			t.Fatalf("SetMtu(%d) = %d, want -1", mtu, rc)
 		}
 	}
+	// Reject MTU > math.MaxInt32 on 64-bit platforms without corrupting mtu/mss.
+	if ^uint(0)>>63 == 1 {
+		prevMtu, prevMss := k.mtu, k.mss
+		over := int(uint64(math.MaxInt32) + 1)
+		if rc := k.SetMtu(over); rc != -1 {
+			t.Fatalf("SetMtu(%d) = %d, want -1", over, rc)
+		}
+		overU32 := int(uint64(math.MaxUint32) + 10)
+		if rc := k.SetMtu(overU32); rc != -1 {
+			t.Fatalf("SetMtu(%d) = %d, want -1", overU32, rc)
+		}
+		if k.mtu != prevMtu || k.mss != prevMss {
+			t.Fatalf("oversized SetMtu mutated state: mtu=%d mss=%d", k.mtu, k.mss)
+		}
+	}
 
 	// Minimum valid MTU: 25 (mss == 1).
 	if rc := k.SetMtu(IKCP_OVERHEAD + 1); rc != 0 {
@@ -381,6 +396,104 @@ func TestFragmentationReassemblyAndStreamMode(t *testing.T) {
 	sa.Flush(false)
 	if len(streamPkts) != 1 || streamPkts[0][5] != 0 || string(streamPkts[0][24:]) != "hello world" {
 		t.Fatalf("unexpected stream output: pkts=%d", len(streamPkts))
+	}
+}
+
+func TestPeekSizeAndRecvFrg255NoWraparound(t *testing.T) {
+	// Regression: seg.frg == 255 must compare against int(seg.frg)+1 == 256, not uint8(255+1) == 0.
+	k := NewKCP(55, nil)
+	k.WndSize(512, 512)
+
+	makePush := func(sn uint32, frg uint8, payload []byte) []byte {
+		pkt := make([]byte, IKCP_OVERHEAD+len(payload))
+		binary.LittleEndian.PutUint32(pkt[0:4], 55)
+		pkt[4] = IKCP_CMD_PUSH
+		pkt[5] = frg
+		binary.LittleEndian.PutUint16(pkt[6:8], 512)
+		binary.LittleEndian.PutUint32(pkt[12:16], sn)
+		binary.LittleEndian.PutUint32(pkt[20:24], uint32(len(payload)))
+		copy(pkt[IKCP_OVERHEAD:], payload)
+		return pkt
+	}
+
+	// Crafted [frg=255, frg=0] (only 2 segments) must NOT pass length guard!
+	if rc := k.Input(makePush(0, 255, []byte("a")), IKCP_PACKET_REGULAR, false); rc != 0 {
+		t.Fatalf("Input sn=0: %d", rc)
+	}
+	if rc := k.Input(makePush(1, 0, []byte("b")), IKCP_PACKET_REGULAR, false); rc != 0 {
+		t.Fatalf("Input sn=1: %d", rc)
+	}
+	if ps := k.PeekSize(); ps != -1 {
+		t.Fatalf("PeekSize on 2-segment frg=255 = %d, want -1", ps)
+	}
+	if rc := k.Recv(make([]byte, 512)); rc != -2 {
+		t.Fatalf("Recv on 2-segment frg=255 = %d, want -2", rc)
+	}
+	if len(k.rcv_queue) != 2 {
+		t.Fatalf("rcv_queue mutated on incomplete frg=255: len=%d, want 2", len(k.rcv_queue))
+	}
+
+	// Complete 256-segment message [frg=255, 254, ..., 0] reassembles cleanly.
+	k2 := NewKCP(55, nil)
+	k2.WndSize(512, 512)
+	want := make([]byte, 256)
+	for i := 0; i < 256; i++ {
+		want[i] = byte(i)
+		frg := uint8(255 - i)
+		if rc := k2.Input(makePush(uint32(i), frg, want[i:i+1]), IKCP_PACKET_REGULAR, false); rc != 0 {
+			t.Fatalf("Input sn=%d: %d", i, rc)
+		}
+		if i < 255 {
+			if ps := k2.PeekSize(); ps != -1 {
+				t.Fatalf("incomplete 256-frag at i=%d: PeekSize=%d, want -1", i, ps)
+			}
+		}
+	}
+	if ps := k2.PeekSize(); ps != 256 {
+		t.Fatalf("complete 256-frag PeekSize=%d, want 256", ps)
+	}
+	got := make([]byte, 256)
+	if n := k2.Recv(got); n != 256 || !bytes.Equal(got, want) {
+		t.Fatalf("complete 256-frag Recv n=%d match=%v", n, bytes.Equal(got, want))
+	}
+}
+
+func TestStreamSendAtomicityOnTooManyFragments(t *testing.T) {
+	// Regression: failed Send (-2) in stream mode must NOT partially mutate the tail segment of snd_queue.
+	k := NewKCP(66, nil)
+	k.SetMtu(124) // mss = 100
+	k.SetStreamMode(true)
+
+	if rc := k.Send([]byte("seed")); rc != 0 {
+		t.Fatalf("initial Send = %d, want 0", rc)
+	}
+	if len(k.snd_queue) != 1 || string(k.snd_queue[0].data) != "seed" {
+		t.Fatalf("unexpected initial snd_queue: %+v", k.snd_queue)
+	}
+
+	// Tail has 96 bytes free. Sending 96 + 255*100 + 1 requires 256 new segments -> must fail with -2 atomically!
+	tooBig := bytes.Repeat([]byte{'X'}, 96+255*100+1)
+	if rc := k.Send(tooBig); rc != -2 {
+		t.Fatalf("oversized stream Send = %d, want -2", rc)
+	}
+	if len(k.snd_queue) != 1 {
+		t.Fatalf("failed stream Send mutated snd_queue len to %d, want 1", len(k.snd_queue))
+	}
+	if string(k.snd_queue[0].data) != "seed" {
+		t.Fatalf("failed stream Send corrupted tail segment: got %d bytes (%q), want %q",
+			len(k.snd_queue[0].data), string(k.snd_queue[0].data[:min(16, len(k.snd_queue[0].data))]), "seed")
+	}
+
+	// Exact boundary: 96 + 255*100 bytes fills tail to 100B + 255 new segments -> must succeed!
+	exact := bytes.Repeat([]byte{'Y'}, 96+255*100)
+	if rc := k.Send(exact); rc != 0 {
+		t.Fatalf("exact boundary stream Send = %d, want 0", rc)
+	}
+	if len(k.snd_queue) != 256 {
+		t.Fatalf("exact boundary snd_queue len = %d, want 256", len(k.snd_queue))
+	}
+	if len(k.snd_queue[0].data) != 100 || string(k.snd_queue[0].data[:4]) != "seed" || k.snd_queue[0].data[99] != 'Y' {
+		t.Fatalf("unexpected coalesced tail segment after exact boundary Send: len=%d", len(k.snd_queue[0].data))
 	}
 }
 

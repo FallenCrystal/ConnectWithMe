@@ -163,9 +163,9 @@ func (kcp *KCP) ReserveBytes(ret int) bool {
 }
 
 // SetMtu changes the maximum transmission unit size.
-// Returns 0 on success, -1 if mtu is too small to hold the KCP header plus reserved bytes and at least 1 byte of payload.
+// Returns 0 on success, -1 if mtu is too small to hold the KCP header plus reserved bytes and at least 1 byte of payload, or exceeds MaxInt32.
 func (kcp *KCP) SetMtu(mtu int) int {
-	if mtu <= IKCP_OVERHEAD+kcp.reserved {
+	if mtu <= IKCP_OVERHEAD+kcp.reserved || int64(mtu) > math.MaxInt32 {
 		return -1
 	}
 	kcp.mtu = uint32(mtu)
@@ -213,9 +213,15 @@ func (kcp *KCP) NoDelay(nodelay, interval, resend, nc int) int {
 // Non-positive values leave the respective window unchanged.
 func (kcp *KCP) WndSize(sndwnd, rcvwnd int) int {
 	if sndwnd > 0 {
+		if int64(sndwnd) > math.MaxInt32 {
+			sndwnd = math.MaxInt32
+		}
 		kcp.snd_wnd = uint32(sndwnd)
 	}
 	if rcvwnd > 0 {
+		if int64(rcvwnd) > math.MaxInt32 {
+			rcvwnd = math.MaxInt32
+		}
 		kcp.rcv_wnd = uint32(rcvwnd)
 	}
 	return 0
@@ -245,7 +251,7 @@ func (kcp *KCP) PeekSize() int {
 	if seg.frg == 0 {
 		return len(seg.data)
 	}
-	if len(kcp.rcv_queue) < int(seg.frg+1) {
+	if len(kcp.rcv_queue) < int(seg.frg)+1 {
 		return -1
 	}
 	length := 0
@@ -316,29 +322,34 @@ func (kcp *KCP) Send(buffer []byte) int {
 		return -2
 	}
 
-	// Append to previous unsent segment in stream mode if space remains.
+	// Pre-compute stream-mode tail coalescing and validate total fragment count
+	// before mutating snd_queue so a -2 failure has zero side effects.
+	extend := 0
 	if kcp.stream != 0 {
 		if n := len(kcp.snd_queue); n > 0 {
-			seg := &kcp.snd_queue[n-1]
-			if len(seg.data) < mss {
-				capacity := mss - len(seg.data)
-				extend := min(len(buffer), capacity)
-				seg.data = append(seg.data, buffer[:extend]...)
-				seg.frg = 0
-				buffer = buffer[extend:]
+			if tailLen := len(kcp.snd_queue[n-1].data); tailLen < mss {
+				extend = min(len(buffer), mss-tailLen)
 			}
-		}
-		if len(buffer) == 0 {
-			return 0
 		}
 	}
 
-	count := 1
-	if len(buffer) > mss {
-		count = (len(buffer) + mss - 1) / mss
+	rem := len(buffer) - extend
+	count := 0
+	if rem > 0 {
+		count = (rem + mss - 1) / mss
+		if count > 255 {
+			return -2
+		}
 	}
-	if count > 255 {
-		return -2
+
+	if extend > 0 {
+		seg := &kcp.snd_queue[len(kcp.snd_queue)-1]
+		seg.data = append(seg.data, buffer[:extend]...)
+		seg.frg = 0
+		buffer = buffer[extend:]
+	}
+	if len(buffer) == 0 {
+		return 0
 	}
 
 	for i := 0; i < count; i++ {
