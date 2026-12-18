@@ -215,6 +215,10 @@ func (p *CodecPlugin) ensureShutdownWatch() {
 		for range ch {
 		}
 		p.mu.Lock()
+		if p.stopped {
+			p.mu.Unlock()
+			return
+		}
 		mgr := p.mgr
 		p.mu.Unlock()
 		if mgr != nil {
@@ -385,6 +389,10 @@ func (p *DecoratorPlugin) ensureShutdownWatch() {
 		for range ch {
 		}
 		p.mu.Lock()
+		if p.stopped {
+			p.mu.Unlock()
+			return
+		}
 		mgr := p.mgr
 		p.mu.Unlock()
 		if mgr != nil {

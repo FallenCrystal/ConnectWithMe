@@ -209,11 +209,39 @@ func (s *pipeStream) Write(p []byte) (int, error) { return s.ch.pw.Write(p) }
 func (s *pipeStream) CloseWrite() error           { return s.ch.pw.Close() }
 func (s *pipeStream) Close() error                { return s.ch.Close() }
 
+type fakeEvSub struct {
+	ch   chan contract.RuntimeEvent
+	once sync.Once
+}
+
+func (s *fakeEvSub) close() {
+	s.once.Do(func() { close(s.ch) })
+}
+
 type fakeNetworkHost struct {
 	contract.NetworkHost
 	mu      sync.Mutex
 	desc    model.ServiceDescriptor
 	handler contract.InboundServiceHandler
+	evSubs  []*fakeEvSub
+}
+
+func (h *fakeNetworkHost) SubscribeEvents(_ ...contract.EventType) (<-chan contract.RuntimeEvent, func()) {
+	sub := &fakeEvSub{ch: make(chan contract.RuntimeEvent, 4)}
+	h.mu.Lock()
+	h.evSubs = append(h.evSubs, sub)
+	h.mu.Unlock()
+	return sub.ch, sub.close
+}
+
+func (h *fakeNetworkHost) CloseEvents() {
+	h.mu.Lock()
+	subs := h.evSubs
+	h.evSubs = nil
+	h.mu.Unlock()
+	for _, sub := range subs {
+		sub.close()
+	}
 }
 
 func (h *fakeNetworkHost) PublishService(desc model.ServiceDescriptor, _ []contract.ProtocolCodecPlugin, handler contract.InboundServiceHandler) (func(), error) {
@@ -320,81 +348,88 @@ func appendName(b []byte, s string) []byte {
 //
 // dataSegments maps memory offset -> literal bytes (e.g. pre-encoded JSON responses).
 func buildMinimalWasmModule(initialPages uint32, callBody []byte, dataSegments map[uint32][]byte) []byte {
+	return buildCustomWasmModule(
+		initialPages,
+		[]byte{0x60, 1, 0x7F, 1, 0x7F},       // cwm_alloc: (i32) -> (i32)
+		[]byte{0x60, 2, 0x7F, 0x7F, 0},       // cwm_free:  (i32, i32) -> ()
+		[]byte{0x60, 2, 0x7F, 0x7F, 1, 0x7E}, // cwm_call:  (i32, i32) -> (i64)
+		nil,
+		callBody,
+		dataSegments,
+	)
+}
+
+func buildCustomWasmModule(
+	initialPages uint32,
+	allocType, freeType, callType []byte,
+	freeBody, callBody []byte,
+	dataSegments map[uint32][]byte,
+) []byte {
 	mod := []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
 
-	// Type section (id=1):
-	// type 0: (i32) -> (i32)      [cwm_alloc]
-	// type 1: (i32, i32) -> ()    [cwm_free]
-	// type 2: (i32, i32) -> (i64) [cwm_call]
 	var typeSec []byte
 	typeSec = appendULEB128(typeSec, 3)
-	typeSec = append(typeSec, 0x60, 1, 0x7F, 1, 0x7F)       // (i32)->(i32)
-	typeSec = append(typeSec, 0x60, 2, 0x7F, 0x7F, 0)       // (i32,i32)->()
-	typeSec = append(typeSec, 0x60, 2, 0x7F, 0x7F, 1, 0x7E) // (i32,i32)->(i64)
+	typeSec = append(typeSec, allocType...)
+	typeSec = append(typeSec, freeType...)
+	typeSec = append(typeSec, callType...)
 	mod = appendSection(mod, 1, typeSec)
 
-	// Function section (id=3): func 0 -> type 0, func 1 -> type 1, func 2 -> type 2
 	var funcSec []byte
 	funcSec = appendULEB128(funcSec, 3)
 	funcSec = append(funcSec, 0, 1, 2)
 	mod = appendSection(mod, 3, funcSec)
 
-	// Memory section (id=5): 1 memory with min=initialPages, no max
 	var memSec []byte
 	memSec = appendULEB128(memSec, 1)
-	memSec = append(memSec, 0x00) // limits: min only
+	memSec = append(memSec, 0x00)
 	memSec = appendULEB128(memSec, initialPages)
 	mod = appendSection(mod, 5, memSec)
 
-	// Global section (id=6): 1 mutable i32 counter initialized to 0 (global 0)
 	var globSec []byte
 	globSec = appendULEB128(globSec, 1)
 	globSec = append(globSec, 0x7F, 0x01, 0x41, 0x00, 0x0B) // i32 mut = 0
 	mod = appendSection(mod, 6, globSec)
 
-	// Export section (id=7)
 	var expSec []byte
 	expSec = appendULEB128(expSec, 4)
 	expSec = appendName(expSec, "memory")
-	expSec = append(expSec, 0x02, 0) // memory 0
+	expSec = append(expSec, 0x02, 0)
 	expSec = appendName(expSec, "cwm_alloc")
-	expSec = append(expSec, 0x00, 0) // func 0
+	expSec = append(expSec, 0x00, 0)
 	expSec = appendName(expSec, "cwm_free")
-	expSec = append(expSec, 0x00, 1) // func 1
+	expSec = append(expSec, 0x00, 1)
 	expSec = appendName(expSec, "cwm_call")
-	expSec = append(expSec, 0x00, 2) // func 2
+	expSec = append(expSec, 0x00, 2)
 	mod = appendSection(mod, 7, expSec)
 
-	// Code section (id=10)
 	encodeFunc := func(body []byte) []byte {
 		var f []byte
-		f = append(f, 0x00) // 0 local decls
+		f = append(f, 0x00)
 		f = append(f, body...)
-		f = append(f, 0x0B) // end
+		f = append(f, 0x0B)
 		var out []byte
 		out = appendULEB128(out, uint32(len(f)))
 		return append(out, f...)
 	}
 	var allocBody []byte
-	allocBody = append(allocBody, 0x41) // i32.const 1024
+	allocBody = append(allocBody, 0x41)
 	allocBody = appendSLEB128(allocBody, 1024)
 
 	var codeSec []byte
 	codeSec = appendULEB128(codeSec, 3)
 	codeSec = append(codeSec, encodeFunc(allocBody)...)
-	codeSec = append(codeSec, encodeFunc(nil)...)
+	codeSec = append(codeSec, encodeFunc(freeBody)...)
 	codeSec = append(codeSec, encodeFunc(callBody)...)
 	mod = appendSection(mod, 10, codeSec)
 
-	// Data section (id=11)
 	if len(dataSegments) > 0 {
 		var dataSec []byte
 		dataSec = appendULEB128(dataSec, uint32(len(dataSegments)))
 		for off, payload := range dataSegments {
-			dataSec = append(dataSec, 0x00) // active memory 0
-			dataSec = append(dataSec, 0x41) // i32.const off
+			dataSec = append(dataSec, 0x00)
+			dataSec = append(dataSec, 0x41)
 			dataSec = appendSLEB128(dataSec, int64(off))
-			dataSec = append(dataSec, 0x0B) // end offset expr
+			dataSec = append(dataSec, 0x0B)
 			dataSec = appendULEB128(dataSec, uint32(len(payload)))
 			dataSec = append(dataSec, payload...)
 		}
@@ -984,4 +1019,211 @@ func TestWasmCancellationTimeoutAndRecovery(t *testing.T) {
 	if !ping.OK {
 		t.Fatal("expected ping.OK == true after recovery")
 	}
+}
+
+func TestWasmInvalidABITypeRejection(t *testing.T) {
+	validAlloc := []byte{0x60, 1, 0x7F, 1, 0x7F}       // (i32)->(i32)
+	validFree := []byte{0x60, 2, 0x7F, 0x7F, 0}        // (i32,i32)->()
+	validCall := []byte{0x60, 2, 0x7F, 0x7F, 1, 0x7E}  // (i32,i32)->(i64)
+	callBodyI64 := []byte{0x42, 0x00}                  // i64.const 0
+	callBodyI32 := []byte{0x41, 0x00}                  // i32.const 0
+
+	cases := []struct {
+		name      string
+		allocType []byte
+		freeType  []byte
+		callType  []byte
+		freeBody  []byte
+		callBody  []byte
+	}{
+		{
+			name:      "alloc_wrong_param_i64",
+			allocType: []byte{0x60, 1, 0x7E, 1, 0x7F}, // (i64)->(i32)
+			freeType:  validFree,
+			callType:  validCall,
+			callBody:  callBodyI64,
+		},
+		{
+			name:      "free_unexpected_result",
+			allocType: validAlloc,
+			freeType:  []byte{0x60, 1, 0x7F, 1, 0x7F}, // (i32)->(i32)
+			callType:  validCall,
+			freeBody:  []byte{0x41, 0x00},
+			callBody:  callBodyI64,
+		},
+		{
+			name:      "free_wrong_param_i64",
+			allocType: validAlloc,
+			freeType:  []byte{0x60, 2, 0x7F, 0x7E, 0}, // (i32,i64)->()
+			callType:  validCall,
+			callBody:  callBodyI64,
+		},
+		{
+			name:      "call_wrong_result_i32",
+			allocType: validAlloc,
+			freeType:  validFree,
+			callType:  []byte{0x60, 2, 0x7F, 0x7F, 1, 0x7F}, // (i32,i32)->(i32)
+			callBody:  callBodyI32,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := buildCustomWasmModule(1, tc.allocType, tc.freeType, tc.callType, tc.freeBody, tc.callBody, nil)
+			cfg := defaultWASMConfig()
+			cfg.WasmFile = schema.FilePath(tc.name + ".wasm")
+			eng, err := NewEngine(EngineOptions{
+				Slot:       "codec",
+				PluginType: TypeCodec,
+				InstanceID: tc.name,
+				WasmPath:   tc.name + ".wasm",
+				WasmBytes:  raw,
+				Config:     cfg,
+			})
+			if err != nil {
+				t.Fatalf("NewEngine: %v", err)
+			}
+			defer func() { _ = eng.Stop(context.Background()) }()
+			if err := eng.Start(context.Background()); err == nil {
+				t.Fatalf("expected ABI signature validation error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestWasmFreeTrapTaintsInstance(t *testing.T) {
+	// cwm_call returns initResp on call #1 (sets global 0 = 1) and pingResp on call #2 (sets global 0 = 2).
+	// cwm_free traps (unreachable) when global 0 == 2, proving a trapping cwm_free invalidates the instance.
+	initResp := []byte(`{"v":1,"id":1,"result":{"protocol_version":1,"plugin_name":"free-trap-guest"}}`)
+	pingResp := []byte(`{"v":1,"id":2,"result":{"ok":true}}`)
+	initPacked := (uint64(4096) << 32) | uint64(len(initResp))
+	pingPacked := (uint64(8192) << 32) | uint64(len(pingResp))
+
+	// freeBody: if global 0 == 2 { unreachable }
+	var freeBody []byte
+	freeBody = append(freeBody, 0x23, 0x00) // global.get 0
+	freeBody = append(freeBody, 0x41, 0x02) // i32.const 2
+	freeBody = append(freeBody, 0x46)       // i32.eq
+	freeBody = append(freeBody, 0x04, 0x40) // if (void)
+	freeBody = append(freeBody, 0x00)       //   unreachable
+	freeBody = append(freeBody, 0x0B)       // end
+
+	// callBody: if global 0 == 0 { global 0 = 1; return initPacked } else { global 0 = 2; return pingPacked }
+	var callBody []byte
+	callBody = append(callBody, 0x23, 0x00) // global.get 0
+	callBody = append(callBody, 0x45)       // i32.eqz
+	callBody = append(callBody, 0x04, 0x7E) // if (result i64)
+	callBody = append(callBody, 0x41, 0x01) //   i32.const 1
+	callBody = append(callBody, 0x24, 0x00) //   global.set 0
+	callBody = append(callBody, 0x42)
+	callBody = appendSLEB128(callBody, int64(initPacked))
+	callBody = append(callBody, 0x05)       // else
+	callBody = append(callBody, 0x41, 0x02) //   i32.const 2
+	callBody = append(callBody, 0x24, 0x00) //   global.set 0
+	callBody = append(callBody, 0x42)
+	callBody = appendSLEB128(callBody, int64(pingPacked))
+	callBody = append(callBody, 0x0B) // end
+
+	raw := buildCustomWasmModule(
+		1,
+		[]byte{0x60, 1, 0x7F, 1, 0x7F},
+		[]byte{0x60, 2, 0x7F, 0x7F, 0},
+		[]byte{0x60, 2, 0x7F, 0x7F, 1, 0x7E},
+		freeBody,
+		callBody,
+		map[uint32][]byte{4096: initResp, 8192: pingResp},
+	)
+
+	cfg := defaultWASMConfig()
+	cfg.WasmFile = "free-trap.wasm"
+	eng, err := NewEngine(EngineOptions{
+		Slot:       "codec",
+		PluginType: TypeCodec,
+		InstanceID: "free-trap-test",
+		WasmPath:   "free-trap.wasm",
+		WasmBytes:  raw,
+		Config:     cfg,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Stop(context.Background()) }()
+
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	var ping protocol.PingResult
+	err = eng.Call(context.Background(), protocol.MethodBridgePing, nil, &ping)
+	if err == nil || !strings.Contains(err.Error(), "cwm_free") {
+		t.Fatalf("expected cwm_free trap error, got %v", err)
+	}
+	// Verify instance was invalidated and closed immediately after cwm_free trap.
+	eng.sem <- struct{}{}
+	taintedCleared := eng.inst == nil
+	<-eng.sem
+	if !taintedCleared {
+		t.Fatal("expected tainted WASM instance to be invalidated after cwm_free trap")
+	}
+}
+
+func TestWasmConcurrentStopAndWatcherBehavior(t *testing.T) {
+	wasmPath := compileTestGuest(t)
+	host := &fakeNetworkHost{}
+
+	cp := NewCodec()
+	cfg := NewCodecConfig()
+	cfg.WasmFile = schema.FilePath(wasmPath)
+	cfg.MemoryLimitPages = 512
+	if err := cp.Provision(contract.ProvisionContext{NetworkID: "default", InstanceID: "wasm-stop-sync"}, cfg); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	cp.BindNetworkHost(host)
+	if err := cp.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Concurrent Engine.Stop calls must both synchronize cleanly under -race.
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- cp.Stop(context.Background())
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Stop failed: %v", err)
+		}
+	}
+
+	// Verify EventBus close automatically stops DecoratorPlugin when Stop wasn't called directly.
+	host2 := &fakeNetworkHost{}
+	dp := NewDecorator()
+	dcfg := NewDecoratorConfig()
+	dcfg.WasmFile = schema.FilePath(wasmPath)
+	dcfg.MemoryLimitPages = 512
+	if err := dp.Provision(contract.ProvisionContext{NetworkID: "default", InstanceID: "wasm-bus-close"}, dcfg); err != nil {
+		t.Fatalf("Provision decorator: %v", err)
+	}
+	dp.BindNetworkHost(host2)
+	if err := dp.Start(context.Background()); err != nil {
+		t.Fatalf("Start decorator: %v", err)
+	}
+	host2.CloseEvents()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if dp.Engine().stopped.Load() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !dp.Engine().stopped.Load() {
+		t.Fatal("expected EventBus close watcher to stop WASM decorator engine")
+	}
+	_ = dp.Stop(context.Background())
 }

@@ -133,6 +133,26 @@ func runHelperProcess(argv []string) int {
 			if mode == "slow" {
 				time.Sleep(2 * time.Second)
 			}
+			if mode == "corrupt_stdout" && !crashedOnce {
+				if markerFile != "" {
+					_ = os.WriteFile(markerFile, []byte("corrupted"), 0o600)
+				}
+				// Write an oversized/garbage length header to desynchronize stdout framing,
+				// then stay alive holding stderr open to verify the host terminates and recovers.
+				_, _ = os.Stdout.Write([]byte{0x7F, 0xFF, 0xFF, 0xFF})
+				time.Sleep(30 * time.Second)
+				return 0
+			}
+			if mode == "dump_env" {
+				envMap := make(map[string]string)
+				for _, kv := range os.Environ() {
+					if k, v, ok := strings.Cut(kv, "="); ok {
+						envMap[k] = v
+					}
+				}
+				_ = writeResp(req.ID, map[string]any{"ok": true, "env": envMap}, nil)
+				continue
+			}
 			if mode == "echo_args" {
 				_ = writeResp(req.ID, map[string]any{"ok": true, "args": args}, nil)
 				continue
@@ -469,6 +489,15 @@ func (s *pipeStream) Write(p []byte) (int, error) { return s.ch.pw.Write(p) }
 func (s *pipeStream) CloseWrite() error           { return s.ch.pw.Close() }
 func (s *pipeStream) Close() error                { return s.ch.Close() }
 
+type fakeEvSub struct {
+	ch   chan contract.RuntimeEvent
+	once sync.Once
+}
+
+func (s *fakeEvSub) close() {
+	s.once.Do(func() { close(s.ch) })
+}
+
 type fakeNetworkHost struct {
 	contract.NetworkHost
 	mu      sync.Mutex
@@ -476,6 +505,25 @@ type fakeNetworkHost struct {
 	handler contract.InboundServiceHandler
 	pubCnt  int
 	unpub   bool
+	evSubs  []*fakeEvSub
+}
+
+func (h *fakeNetworkHost) SubscribeEvents(_ ...contract.EventType) (<-chan contract.RuntimeEvent, func()) {
+	sub := &fakeEvSub{ch: make(chan contract.RuntimeEvent, 4)}
+	h.mu.Lock()
+	h.evSubs = append(h.evSubs, sub)
+	h.mu.Unlock()
+	return sub.ch, sub.close
+}
+
+func (h *fakeNetworkHost) CloseEvents() {
+	h.mu.Lock()
+	subs := h.evSubs
+	h.evSubs = nil
+	h.mu.Unlock()
+	for _, sub := range subs {
+		sub.close()
+	}
 }
 
 func (h *fakeNetworkHost) PublishService(desc model.ServiceDescriptor, _ []contract.ProtocolCodecPlugin, handler contract.InboundServiceHandler) (func(), error) {
@@ -1073,4 +1121,147 @@ func TestProcessTimeoutCancellationForceKillAndNoShellInjection(t *testing.T) {
 	if len(argsResp.Args) < 2 || argsResp.Args[1] != shellPayload {
 		t.Fatalf("expected literal arg %q, got %+v", shellPayload, argsResp.Args)
 	}
+}
+
+func TestProcessCorruptStdoutRecovery(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "corrupt.marker")
+	cfg := helperProcessConfig("corrupt_stdout", marker)
+	cfg.MaxRestarts = 2
+	cfg.RestartBackoff = schema.Duration(30 * time.Millisecond)
+
+	mgr, err := NewManager(ManagerOptions{
+		Slot:        "codec",
+		PluginType:  TypeCodec,
+		InstanceID:  "corrupt-stdout-test",
+		ResolvedCmd: os.Args[0],
+		Config:      cfg,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Stop(context.Background()) }()
+
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	firstPID := mgr.Stats().PID
+
+	// First ping causes child to write an oversized garbage stdout header and sleep holding stderr open.
+	var ping protocol.PingResult
+	if err := mgr.Call(context.Background(), protocol.MethodBridgePing, nil, &ping); err == nil {
+		t.Fatal("expected first ping to fail on corrupted stdout frame")
+	}
+
+	// Host must have killed the stuck child and restarted a fresh process (no livelock!).
+	callCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := mgr.Call(callCtx, protocol.MethodBridgePing, nil, &ping); err != nil {
+		t.Fatalf("expected recovery ping after corrupt stdout to succeed, got %v", err)
+	}
+	if !ping.OK {
+		t.Fatal("expected ping.OK == true after corrupt stdout recovery")
+	}
+	stats := mgr.Stats()
+	if stats.PID == firstPID || stats.TotalCrashes < 1 || stats.TotalStarts < 2 {
+		t.Fatalf("unexpected recovery stats: firstPID=%d stats=%+v", firstPID, stats)
+	}
+}
+
+func TestProcessEnvScrubbing(t *testing.T) {
+	t.Setenv("CWM_PARAM_DB_PASSWORD", "top-secret-param")
+	t.Setenv("cwm_param_lowercase", "also-secret-param")
+	t.Setenv("HOST_API_TOKEN", "leaked-token")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "leaked-secret")
+	t.Setenv("SAFE_CWM_BRIDGE_TEST_VAR", "safe-value")
+
+	cfg := helperProcessConfig("dump_env")
+	cfg.Env["EXPLICIT_BRIDGE_TOKEN"] = "explicit-allowed"
+	cfg.Env["SAFE_CWM_BRIDGE_TEST_VAR"] = "overridden-safe"
+
+	mgr, err := NewManager(ManagerOptions{
+		Slot:        "codec",
+		PluginType:  TypeCodec,
+		InstanceID:  "env-scrub-test",
+		ResolvedCmd: os.Args[0],
+		Config:      cfg,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Stop(context.Background()) }()
+
+	var resp struct {
+		OK  bool              `json:"ok"`
+		Env map[string]string `json:"env"`
+	}
+	if err := mgr.Call(context.Background(), protocol.MethodBridgePing, nil, &resp); err != nil {
+		t.Fatalf("Call dump_env: %v", err)
+	}
+	for _, forbidden := range []string{"CWM_PARAM_DB_PASSWORD", "cwm_param_lowercase", "HOST_API_TOKEN", "AWS_SECRET_ACCESS_KEY"} {
+		if v, exists := resp.Env[forbidden]; exists {
+			t.Fatalf("sensitive parent env %q leaked to subprocess (value=%q)", forbidden, v)
+		}
+	}
+	if resp.Env["EXPLICIT_BRIDGE_TOKEN"] != "explicit-allowed" {
+		t.Fatalf("expected explicit cfg.Env to be passed, got %q", resp.Env["EXPLICIT_BRIDGE_TOKEN"])
+	}
+	if resp.Env["SAFE_CWM_BRIDGE_TEST_VAR"] != "overridden-safe" {
+		t.Fatalf("expected overridden safe env var, got %q", resp.Env["SAFE_CWM_BRIDGE_TEST_VAR"])
+	}
+}
+
+func TestProcessCodecDecoratorStopRespectsDeadlineAndWatcher(t *testing.T) {
+	// 1. Direct Stop(ctx) on CodecPlugin with bound NetworkHost honors ctx deadline
+	//    instead of blocking inside watcher's context.Background() Stop.
+	host := &fakeNetworkHost{}
+	cp := NewCodec()
+	cfg := NewCodecConfig()
+	cfg.ProcessConfig = helperProcessConfig("ignore_shutdown")
+	cfg.ShutdownTimeout = schema.Duration(10 * time.Second)
+	if err := cp.Provision(contract.ProvisionContext{NetworkID: "default", InstanceID: "codec-stop-dl"}, cfg); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	cp.BindNetworkHost(host)
+	if err := cp.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := cp.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Stop(shortCtx) ignored caller deadline and took %v", elapsed)
+	}
+
+	// 2. Closing EventBus without calling Stop automatically cleans up DecoratorPlugin subprocess.
+	host2 := &fakeNetworkHost{}
+	dp := NewDecorator()
+	dcfg := NewDecoratorConfig()
+	dcfg.ProcessConfig = helperProcessConfig("decorator")
+	if err := dp.Provision(contract.ProvisionContext{NetworkID: "default", InstanceID: "dec-bus-close"}, dcfg); err != nil {
+		t.Fatalf("Provision decorator: %v", err)
+	}
+	dp.BindNetworkHost(host2)
+	if err := dp.Start(context.Background()); err != nil {
+		t.Fatalf("Start decorator: %v", err)
+	}
+	if !dp.Manager().Stats().Running {
+		t.Fatal("expected decorator process running after Start")
+	}
+	host2.CloseEvents()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !dp.Manager().Stats().Running {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if dp.Manager().Stats().Running {
+		t.Fatal("expected EventBus close watcher to stop decorator subprocess")
+	}
+	_ = dp.Stop(context.Background())
 }

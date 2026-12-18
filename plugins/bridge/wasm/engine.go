@@ -66,6 +66,8 @@ type Engine struct {
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 	stopped    atomic.Bool
+	stopDone   chan struct{}
+	stopErr    error
 
 	// sem is a 1-slot semaphore protecting runtime/compiled/inst so waiters honor ctx.Done().
 	sem      chan struct{}
@@ -105,6 +107,7 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		initConfig: initCfg,
 		stopCtx:    stopCtx,
 		stopCancel: stopCancel,
+		stopDone:   make(chan struct{}),
 		sem:        make(chan struct{}, 1),
 		cache:      opts.CompilationCache,
 	}, nil
@@ -188,11 +191,22 @@ func (e *Engine) Call(ctx context.Context, method string, params any, out any) e
 	return e.callOnInstanceLocked(callCtx, inst, method, params, out)
 }
 
-// Stop sends best-effort bridge.shutdown and closes the wazero runtime and all instances. Idempotent.
+// Stop sends best-effort bridge.shutdown and closes the wazero runtime and all instances.
+// Idempotent and synchronous: concurrent callers wait until shutdown completes or ctx expires.
 func (e *Engine) Stop(ctx context.Context) error {
-	if e.stopped.Swap(true) {
-		return nil
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	if e.stopped.Swap(true) {
+		select {
+		case <-e.stopDone:
+			return e.stopErr
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	defer close(e.stopDone)
+
 	// Cancel any in-flight WASM execution promptly via WithCloseOnContextDone.
 	e.stopCancel()
 
@@ -201,18 +215,20 @@ func (e *Engine) Stop(ctx context.Context) error {
 	defer func() { <-e.sem }()
 
 	closeCtx := ctx
-	if closeCtx == nil || closeCtx.Err() != nil {
+	if closeCtx.Err() != nil {
 		var cancel context.CancelFunc
 		closeCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 	}
 
-	if e.inst != nil && !e.inst.mod.IsClosed() {
+	if inst := e.inst; inst != nil && !inst.mod.IsClosed() {
 		shutCtx, shutCancel := context.WithTimeout(closeCtx, 500*time.Millisecond)
 		var shutRes protocol.ShutdownResult
-		_ = e.callOnInstanceLocked(shutCtx, e.inst, protocol.MethodBridgeShutdown, protocol.ShutdownParams{Reason: "stop"}, &shutRes)
+		_ = e.callOnInstanceLocked(shutCtx, inst, protocol.MethodBridgeShutdown, protocol.ShutdownParams{Reason: "stop"}, &shutRes)
 		shutCancel()
-		_ = e.inst.mod.Close(closeCtx)
+		if !inst.mod.IsClosed() {
+			_ = inst.mod.Close(closeCtx)
+		}
 	}
 	e.inst = nil
 
@@ -222,6 +238,7 @@ func (e *Engine) Stop(ctx context.Context) error {
 		e.rt = nil
 		e.compiled = nil
 	}
+	e.stopErr = closeErr
 	return closeErr
 }
 
@@ -383,7 +400,10 @@ func bindGuestABI(mod api.Module) (*wasmInstance, error) {
 	if allocFn == nil {
 		return nil, fmt.Errorf("bridge wasm: guest module missing required export %q", guestAllocFunc)
 	}
-	if len(allocFn.Definition().ParamTypes()) != 1 || len(allocFn.Definition().ResultTypes()) != 1 {
+	allocParams := allocFn.Definition().ParamTypes()
+	allocResults := allocFn.Definition().ResultTypes()
+	if len(allocParams) != 1 || allocParams[0] != api.ValueTypeI32 ||
+		len(allocResults) != 1 || allocResults[0] != api.ValueTypeI32 {
 		return nil, fmt.Errorf("bridge wasm: %q must have signature (i32) -> i32", guestAllocFunc)
 	}
 
@@ -391,16 +411,24 @@ func bindGuestABI(mod api.Module) (*wasmInstance, error) {
 	if freeFn == nil {
 		return nil, fmt.Errorf("bridge wasm: guest module missing required export %q", guestFreeFunc)
 	}
-	freeArity := len(freeFn.Definition().ParamTypes())
-	if freeArity != 1 && freeArity != 2 {
-		return nil, fmt.Errorf("bridge wasm: %q must accept (i32, i32) or (i32)", guestFreeFunc)
+	freeParams := freeFn.Definition().ParamTypes()
+	freeResults := freeFn.Definition().ResultTypes()
+	freeArity := len(freeParams)
+	if len(freeResults) != 0 ||
+		(freeArity != 1 && freeArity != 2) ||
+		freeParams[0] != api.ValueTypeI32 ||
+		(freeArity == 2 && freeParams[1] != api.ValueTypeI32) {
+		return nil, fmt.Errorf("bridge wasm: %q must have signature (i32, i32) -> () or (i32) -> ()", guestFreeFunc)
 	}
 
 	callFn := mod.ExportedFunction(guestCallFunc)
 	if callFn == nil {
 		return nil, fmt.Errorf("bridge wasm: guest module missing required export %q", guestCallFunc)
 	}
-	if len(callFn.Definition().ParamTypes()) != 2 || len(callFn.Definition().ResultTypes()) != 1 {
+	callParams := callFn.Definition().ParamTypes()
+	callResults := callFn.Definition().ResultTypes()
+	if len(callParams) != 2 || callParams[0] != api.ValueTypeI32 || callParams[1] != api.ValueTypeI32 ||
+		len(callResults) != 1 || callResults[0] != api.ValueTypeI64 {
 		return nil, fmt.Errorf("bridge wasm: %q must have signature (i32, i32) -> i64", guestCallFunc)
 	}
 
@@ -413,7 +441,7 @@ func bindGuestABI(mod api.Module) (*wasmInstance, error) {
 	}, nil
 }
 
-func (e *Engine) callOnInstanceLocked(ctx context.Context, inst *wasmInstance, method string, params any, out any) error {
+func (e *Engine) callOnInstanceLocked(ctx context.Context, inst *wasmInstance, method string, params any, out any) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -440,9 +468,11 @@ func (e *Engine) callOnInstanceLocked(ctx context.Context, inst *wasmInstance, m
 
 	defer func() {
 		if !inst.mod.IsClosed() {
-			freeCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			freeCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 			defer cancel()
-			e.freeGuestBytes(freeCtx, inst, reqPtr, reqLen)
+			if ferr := e.freeGuestBytesLocked(freeCtx, inst, reqPtr, reqLen); ferr != nil && retErr == nil {
+				retErr = fmt.Errorf("bridge wasm: %s(req) failed: %w", guestFreeFunc, ferr)
+			}
 		}
 	}()
 
@@ -467,7 +497,7 @@ func (e *Engine) callOnInstanceLocked(ctx context.Context, inst *wasmInstance, m
 	}
 	if uint64(respLen) > uint64(e.maxPayload) {
 		if respPtr != 0 && !inst.mod.IsClosed() {
-			e.freeGuestBytes(ctx, inst, respPtr, respLen)
+			_ = e.freeGuestBytesLocked(ctx, inst, respPtr, respLen)
 		}
 		return fmt.Errorf("bridge wasm: response size %d exceeds max %d: %w", respLen, e.maxPayload, contract.ErrFrameTooLarge)
 	}
@@ -478,7 +508,9 @@ func (e *Engine) callOnInstanceLocked(ctx context.Context, inst *wasmInstance, m
 	}
 	respCopy := append([]byte(nil), rawResp...)
 	if respPtr != 0 && !inst.mod.IsClosed() {
-		e.freeGuestBytes(ctx, inst, respPtr, respLen)
+		if ferr := e.freeGuestBytesLocked(ctx, inst, respPtr, respLen); ferr != nil {
+			return fmt.Errorf("bridge wasm: %s(resp) failed: %w", guestFreeFunc, ferr)
+		}
 	}
 
 	resp, err := protocol.DecodeResponse(respCopy, id)
@@ -496,12 +528,18 @@ func (e *Engine) callOnInstanceLocked(ctx context.Context, inst *wasmInstance, m
 	return nil
 }
 
-func (e *Engine) freeGuestBytes(ctx context.Context, inst *wasmInstance, ptr, length uint32) {
+func (e *Engine) freeGuestBytesLocked(ctx context.Context, inst *wasmInstance, ptr, length uint32) error {
+	var err error
 	if inst.freeArity == 1 {
-		_, _ = inst.freeFn.Call(ctx, uint64(ptr))
+		_, err = inst.freeFn.Call(ctx, uint64(ptr))
 	} else {
-		_, _ = inst.freeFn.Call(ctx, uint64(ptr), uint64(length))
+		_, err = inst.freeFn.Call(ctx, uint64(ptr), uint64(length))
 	}
+	if err != nil {
+		e.invalidateIfTaintedLocked(inst, ctx)
+		return err
+	}
+	return nil
 }
 
 func (e *Engine) invalidateIfTaintedLocked(inst *wasmInstance, ctx context.Context) {

@@ -72,8 +72,9 @@ type procInstance struct {
 	closed   bool
 	closeErr error
 
-	ioWG sync.WaitGroup
-	done chan struct{}
+	ioWG     sync.WaitGroup
+	done     chan struct{}
+	stopping atomic.Bool
 }
 
 // Manager supervises a single external bridge subprocess and multiplexes RPC calls over stdio.
@@ -581,6 +582,7 @@ func (m *Manager) sendCancelBestEffort(inst *procInstance, targetID uint64) {
 }
 
 func (m *Manager) stopInstanceGracefully(ctx context.Context, inst *procInstance) {
+	inst.stopping.Store(true)
 	shutdownTimeout := m.cfg.ShutdownTimeout.AsDuration()
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = defaultShutdownTimeout
@@ -638,6 +640,7 @@ func (m *Manager) stopInstanceGracefully(ctx context.Context, inst *procInstance
 }
 
 func (m *Manager) forceKillInstance(inst *procInstance) {
+	inst.stopping.Store(true)
 	inst.writeMu.Lock()
 	_ = inst.stdin.Close()
 	inst.writeMu.Unlock()
@@ -688,6 +691,16 @@ func (p *procInstance) readLoop() {
 		raw, err := protocol.ReadFrame(p.stdout, p.maxPayload)
 		if err != nil {
 			p.failAllPending(fmt.Errorf("bridge process stdout read: %w", err))
+			if !p.stopping.Load() {
+				// On framing desynchronization or unexpected stdout EOF while the child may
+				// still hold stderr open, forcibly terminate the process group so stderrLoop
+				// unblocks, waitLoop reaps the process, and crash recovery can proceed.
+				p.writeMu.Lock()
+				_ = p.stdin.Close()
+				p.writeMu.Unlock()
+				killProcessGroup(p.cmd)
+				p.procCancel()
+			}
 			return
 		}
 		resp, err := protocol.DecodeResponse(raw, 0)
@@ -790,19 +803,39 @@ func parseLogLevel(s string) slog.Level {
 }
 
 func buildProcessEnv(extra map[string]string) []string {
-	env := os.Environ()
+	inherited := os.Environ()
+	out := make([]string, 0, len(inherited)+len(extra))
+	for _, kv := range inherited {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if shouldScrubInheritedEnv(k) {
+			continue
+		}
+		if _, overridden := extra[k]; overridden {
+			continue
+		}
+		out = append(out, kv)
+	}
 	if len(extra) == 0 {
-		return env
+		return out
 	}
 	keys := make([]string, 0, len(extra))
 	for k := range extra {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	out := make([]string, len(env), len(env)+len(keys))
-	copy(out, env)
 	for _, k := range keys {
 		out = append(out, k+"="+extra[k])
 	}
 	return out
+}
+
+func shouldScrubInheritedEnv(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if strings.HasPrefix(upper, "CWM_PARAM_") {
+		return true
+	}
+	return protocol.IsSensitiveKey(key)
 }
