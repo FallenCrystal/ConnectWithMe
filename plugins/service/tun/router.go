@@ -46,7 +46,13 @@ func parseIPPacket(pkt []byte) (uint8, netip.Addr, netip.Addr, bool) {
 		var srcBytes, dstBytes [16]byte
 		copy(srcBytes[:], pkt[8:24])
 		copy(dstBytes[:], pkt[24:40])
-		return 6, netip.AddrFrom16(srcBytes), netip.AddrFrom16(dstBytes), true
+		src := netip.AddrFrom16(srcBytes)
+		dst := netip.AddrFrom16(dstBytes)
+		// Reject IPv4-mapped IPv6 addresses on the wire to prevent cross-family routing/anti-spoofing bypass.
+		if src.Is4In6() || dst.Is4In6() {
+			return 0, netip.Addr{}, netip.Addr{}, false
+		}
+		return 6, src, dst, true
 	default:
 		return 0, netip.Addr{}, netip.Addr{}, false
 	}
@@ -148,7 +154,7 @@ func newRouteTable(localCIDRs []netip.Prefix, autoSubnet netip.Prefix, peers []P
 	}
 	for _, p := range localCIDRs {
 		if p.IsValid() {
-			rt.localAddrs[p.Addr().Unmap()] = true
+			rt.localAddrs[p.Addr()] = true
 		}
 	}
 	for _, peer := range peers {
@@ -197,7 +203,7 @@ func (rt *routeTable) RegisterPeer(peer model.PeerIdentity) []netip.Prefix {
 			return slices.Clone(existing)
 		}
 		ip, err := DeriveDeterministicIP(rt.autoSubnet, peer.NodeID)
-		if err == nil && !rt.localAddrs[ip.Unmap()] {
+		if err == nil && !rt.localAddrs[ip] {
 			hostBits := 32
 			if ip.Is6() {
 				hostBits = 128
@@ -222,37 +228,43 @@ func (rt *routeTable) UnregisterDynamicPeer(nodeID model.NodeID) {
 	rt.mu.Unlock()
 }
 
-// LookupDst performs longest-prefix match for dst. Returns ("", false) for local or unrouted addresses.
+// LookupDst performs family-strict longest-prefix match for dst.
+// Returns ("", false) for local, IPv4-mapped IPv6, or unrouted addresses.
 func (rt *routeTable) LookupDst(dst netip.Addr) (model.NodeID, bool) {
-	addr := dst.Unmap()
+	if !dst.IsValid() || dst.Is4In6() {
+		return "", false
+	}
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
-	if rt.localAddrs[addr] {
+	if rt.localAddrs[dst] {
 		return "", false
 	}
 	for _, r := range rt.routes {
-		if r.prefix.Contains(addr) {
+		if r.prefix.Addr().Is4() == dst.Is4() && r.prefix.Contains(dst) {
 			return r.peer, true
 		}
 	}
 	return "", false
 }
 
-// CheckPeerSource enforces source-IP anti-spoofing: returns true iff src falls within an allowed CIDR of peer.
+// CheckPeerSource enforces family-strict source-IP anti-spoofing:
+// returns true iff src falls within an allowed CIDR of peer of the same IP family.
 func (rt *routeTable) CheckPeerSource(peer model.NodeID, src netip.Addr) bool {
-	addr := src.Unmap()
+	if !src.IsValid() || src.Is4In6() {
+		return false
+	}
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
 	if cidrs, ok := rt.staticByNode[peer]; ok {
 		for _, p := range cidrs {
-			if p.Contains(addr) {
+			if p.Addr().Is4() == src.Is4() && p.Contains(src) {
 				return true
 			}
 		}
 	}
 	if cidrs, ok := rt.dynByNode[peer]; ok {
 		for _, p := range cidrs {
-			if p.Contains(addr) {
+			if p.Addr().Is4() == src.Is4() && p.Contains(src) {
 				return true
 			}
 		}

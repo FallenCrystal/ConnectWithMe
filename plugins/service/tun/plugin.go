@@ -2,7 +2,9 @@ package tun
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/netip"
 	"slices"
@@ -38,6 +40,7 @@ type peerState struct {
 	lastActive atomic.Int64
 
 	chMu     sync.Mutex
+	closed   bool
 	activeCh contract.Channel
 	allChs   map[contract.Channel]struct{}
 }
@@ -70,13 +73,17 @@ func (ps *peerState) currentChannel() contract.Channel {
 	return ch
 }
 
-func (ps *peerState) attachChannel(ch contract.Channel, replace bool) {
+func (ps *peerState) attachChannel(ch contract.Channel, replace bool) bool {
 	ps.chMu.Lock()
+	defer ps.chMu.Unlock()
+	if ps.closed {
+		return false
+	}
 	ps.allChs[ch] = struct{}{}
 	if replace || ps.activeCh == nil {
 		ps.activeCh = ch
 	}
-	ps.chMu.Unlock()
+	return true
 }
 
 func (ps *peerState) detachChannel(ch contract.Channel) {
@@ -94,6 +101,7 @@ func (ps *peerState) detachChannel(ch contract.Channel) {
 
 func (ps *peerState) closeAllChannels(resetIdle bool) {
 	ps.chMu.Lock()
+	ps.closed = true
 	chs := make([]contract.Channel, 0, len(ps.allChs))
 	for ch := range ps.allChs {
 		chs = append(chs, ch)
@@ -144,8 +152,9 @@ type Plugin struct {
 	unsubCat    func()
 	unsubEvents func()
 
-	peersMu sync.Mutex
-	peers   map[model.NodeID]*peerState
+	peersMu    sync.Mutex
+	peers      map[model.NodeID]*peerState
+	endpointMu sync.Mutex
 
 	txPackets        atomic.Uint64
 	rxPackets        atomic.Uint64
@@ -380,15 +389,22 @@ func (p *Plugin) Start(ctx context.Context) error {
 	}
 	p.mu.Unlock()
 
-	h.AnnounceLocalEndpoint("tun", model.EndpointDesc{
-		Kind:      model.EndpointKindOpaque,
-		Value:     dev.Name(),
-		Transport: "tun",
-		Attributes: map[string]string{
-			"mtu":       strconv.Itoa(dev.MTU()),
-			"addresses": strings.Join(addrStrings, ","),
-		},
-	})
+	p.endpointMu.Lock()
+	p.mu.Lock()
+	canAnnounce := !p.stopped
+	p.mu.Unlock()
+	if canAnnounce {
+		h.AnnounceLocalEndpoint("tun", model.EndpointDesc{
+			Kind:      model.EndpointKindOpaque,
+			Value:     dev.Name(),
+			Transport: "tun",
+			Attributes: map[string]string{
+				"mtu":       strconv.Itoa(dev.MTU()),
+				"addresses": strings.Join(addrStrings, ","),
+			},
+		})
+	}
+	p.endpointMu.Unlock()
 
 	if logger != nil {
 		logger.Info("service.tun started",
@@ -532,6 +548,16 @@ func (p *Plugin) tunReadLoop(ctx context.Context, dev TUNDevice) {
 	for {
 		n, err := dev.ReadPacket(buf)
 		if err != nil {
+			if errors.Is(err, io.ErrShortBuffer) {
+				p.droppedMTU.Add(1)
+				p.mu.Lock()
+				logger := p.logger
+				p.mu.Unlock()
+				if logger != nil {
+					logger.Debug("service.tun dropped oversized outbound packet (short read buffer)", "interface", dev.Name(), "mtu", mtu)
+				}
+				continue
+			}
 			if ctx.Err() == nil {
 				p.mu.Lock()
 				logger := p.logger
@@ -583,21 +609,21 @@ func (p *Plugin) getOrCreatePeerState(peerID model.NodeID) *peerState {
 	p.peersMu.Lock()
 	defer p.peersMu.Unlock()
 
-	p.mu.Lock()
-	stopped := p.stopped
-	runCtx := p.runCtx
-	p.mu.Unlock()
-	if stopped || runCtx == nil {
-		return nil
-	}
-
-	ps, ok := p.peers[peerID]
-	if ok {
+	if ps, ok := p.peers[peerID]; ok {
 		return ps
 	}
-	ps = newPeerState(runCtx, peerID)
-	p.peers[peerID] = ps
+
+	p.mu.Lock()
+	if p.stopped || p.runCtx == nil {
+		p.mu.Unlock()
+		return nil
+	}
+	runCtx := p.runCtx
 	p.wg.Add(1)
+	p.mu.Unlock()
+
+	ps := newPeerState(runCtx, peerID)
+	p.peers[peerID] = ps
 	go p.runPeerTxLoop(ps)
 	return ps
 }
@@ -700,9 +726,25 @@ func (p *Plugin) runPeerTxLoop(ps *peerState) {
 					continue
 				}
 				nextDialAfter = time.Time{}
-				ps.attachChannel(opened, true)
+				p.mu.Lock()
+				if p.stopped {
+					p.mu.Unlock()
+					_ = opened.Close()
+					pbuf.Release()
+					return
+				}
 				p.wg.Add(1)
-				go p.readFromChannel(ps, opened)
+				p.mu.Unlock()
+				if !ps.attachChannel(opened, true) {
+					p.wg.Done()
+					_ = opened.Close()
+					pbuf.Release()
+					return
+				}
+				go func(c contract.Channel) {
+					defer p.wg.Done()
+					p.readFromChannel(ps, c)
+				}(opened)
 				ch = opened
 			}
 
@@ -711,6 +753,14 @@ func (p *Plugin) runPeerTxLoop(ps *peerState) {
 				Proto:   model.ProtoRawDatagram,
 				Payload: pbuf,
 			}); err != nil {
+				if errors.Is(err, contract.ErrFrameTooLarge) {
+					p.droppedMTU.Add(1)
+					if ps.ctx.Err() == nil && logger != nil {
+						logger.Debug("service.tun dropped outbound packet exceeding carrier frame limit",
+							"service_id", cfg.ServiceID, "peer", ps.nodeID, "err", err)
+					}
+					continue
+				}
 				ps.detachChannel(ch)
 				_ = ch.Close()
 				if ps.ctx.Err() == nil && logger != nil {
@@ -734,7 +784,9 @@ func (p *Plugin) acceptChannel(_ context.Context, ch contract.Channel) {
 	router := p.router
 	logger := p.logger
 	svcID := p.cfg.ServiceID
+	p.wg.Add(1)
 	p.mu.Unlock()
+	defer p.wg.Done()
 
 	peer := ch.Peer()
 	if peer.NodeID == "" {
@@ -757,15 +809,16 @@ func (p *Plugin) acceptChannel(_ context.Context, ch contract.Channel) {
 		_ = ch.Reset(resetCodeInternal)
 		return
 	}
-	ps.attachChannel(ch, false)
+	if !ps.attachChannel(ch, false) {
+		_ = ch.Close()
+		return
+	}
 	ps.touch()
 
-	p.wg.Add(1)
 	p.readFromChannel(ps, ch)
 }
 
 func (p *Plugin) readFromChannel(ps *peerState, ch contract.Channel) {
-	defer p.wg.Done()
 	defer func() {
 		ps.detachChannel(ch)
 		_ = ch.Close()
@@ -869,9 +922,11 @@ func (p *Plugin) Stop(ctx context.Context) error {
 	if unsubEv != nil {
 		unsubEv()
 	}
+	p.endpointMu.Lock()
 	if revoker, ok := h.(interface{ RevokeLocalEndpoint(name string) }); ok {
 		revoker.RevokeLocalEndpoint("tun")
 	}
+	p.endpointMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}

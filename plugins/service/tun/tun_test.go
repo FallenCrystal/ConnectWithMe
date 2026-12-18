@@ -771,6 +771,311 @@ func TestTUN_InboundMTUDrop(t *testing.T) {
 	}
 }
 
+func TestTUN_IPv4MappedIPv6SpoofDropped(t *testing.T) {
+	peerA := model.PeerIdentity{NodeID: "n_v4only_a", DisplayName: "V4OnlyA"}
+	peerB := model.PeerIdentity{NodeID: "n_dual_b", DisplayName: "DualB"}
+	hostA, hostB, cleanup := setupTUNMuxPair(t, peerA, peerB)
+	defer cleanup()
+
+	memB := tun.NewMemoryTUNDevice("dualB", 1280)
+	plugB := tun.NewWithDeviceFactory(func(opts tun.DeviceOptions) (tun.TUNDevice, error) { return memB, nil })
+	cfgB := &tun.Config{
+		ServiceID: "tun.v4in6",
+		Addresses: schema.CIDRList{mustCIDR(t, "10.99.0.2/24"), mustCIDR(t, "fd00:4357::2/64")},
+		MTU:       1280,
+		Peers: []tun.PeerRouteConfig{
+			// peerA is ONLY authorized for IPv4 10.99.0.1/32, NOT any IPv6 prefix!
+			{NodeID: peerA.NodeID, AllowedCIDRs: schema.CIDRList{mustCIDR(t, "10.99.0.1/32")}},
+		},
+	}
+	if err := plugB.Provision(contract.ProvisionContext{Context: context.Background()}, cfgB); err != nil {
+		t.Fatalf("Provision B: %v", err)
+	}
+	plugB.BindNetworkHost(hostB)
+	if err := plugB.Start(context.Background()); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	defer func() { _ = plugB.Stop(context.Background()) }()
+	time.Sleep(50 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ch, err := hostA.OpenServiceChannel(ctx, contract.OpenServiceRequest{
+		ServiceID:      "tun.v4in6",
+		PreferredOwner: peerB.NodeID,
+	})
+	if err != nil {
+		t.Fatalf("OpenServiceChannel: %v", err)
+	}
+	defer func() { _ = ch.Close() }()
+
+	// Craft an IPv6 packet whose source is ::ffff:10.99.0.1 (IPv4-mapped IPv6 of peerA's allowed IPv4).
+	mappedSrc := netip.MustParseAddr("::ffff:10.99.0.1")
+	v6Dst := netip.MustParseAddr("fd00:4357::2")
+	forgedV6 := buildIPv6Packet(mappedSrc, v6Dst, []byte("v4-in-v6-bypass-attempt"))
+	fbuf := model.AcquireBuffer(len(forgedV6))
+	copy(fbuf.Bytes(), forgedV6)
+	if err := ch.SendEnvelope(ctx, contract.Envelope{Proto: model.ProtoRawDatagram, Payload: fbuf}); err != nil {
+		t.Fatalf("SendEnvelope forgedV6: %v", err)
+	}
+
+	// Send a legitimate IPv4 packet as a fence.
+	validV4 := buildIPv4Packet(netip.MustParseAddr("10.99.0.1"), netip.MustParseAddr("10.99.0.2"), []byte("legit-v4"))
+	vbuf := model.AcquireBuffer(len(validV4))
+	copy(vbuf.Bytes(), validV4)
+	if err := ch.SendEnvelope(ctx, contract.Envelope{Proto: model.ProtoRawDatagram, Payload: vbuf}); err != nil {
+		t.Fatalf("SendEnvelope validV4: %v", err)
+	}
+
+	got, err := memB.ReceiveOutbound(ctx)
+	if err != nil {
+		t.Fatalf("ReceiveOutbound: %v", err)
+	}
+	if !bytes.Equal(got, validV4) {
+		t.Fatalf("IPv4-mapped IPv6 packet bypassed anti-spoofing! got version=%d len=%d", got[0]>>4, len(got))
+	}
+	if st := plugB.Stats(); st.DroppedMalformed < 1 {
+		t.Fatalf("expected DroppedMalformed >= 1 for IPv4-mapped IPv6 packet, got %+v", st)
+	}
+}
+
+func TestTUN_ShortBufferSurvival(t *testing.T) {
+	peerA := model.PeerIdentity{NodeID: "n_short_a", DisplayName: "ShortA"}
+	peerB := model.PeerIdentity{NodeID: "n_short_b", DisplayName: "ShortB"}
+	hostA, hostB, cleanup := setupTUNMuxPair(t, peerA, peerB)
+	defer cleanup()
+
+	memA := tun.NewMemoryTUNDevice("shortA", 1280)
+	memB := tun.NewMemoryTUNDevice("shortB", 1280)
+	plugA := tun.NewWithDeviceFactory(func(opts tun.DeviceOptions) (tun.TUNDevice, error) { return memA, nil })
+	plugB := tun.NewWithDeviceFactory(func(opts tun.DeviceOptions) (tun.TUNDevice, error) { return memB, nil })
+
+	cfgA := &tun.Config{
+		ServiceID: "tun.short",
+		Addresses: schema.CIDRList{mustCIDR(t, "10.55.0.1/24")},
+		MTU:       1280,
+		Peers:     []tun.PeerRouteConfig{{NodeID: peerB.NodeID, AllowedCIDRs: schema.CIDRList{mustCIDR(t, "10.55.0.2/32")}}},
+	}
+	cfgB := &tun.Config{
+		ServiceID: "tun.short",
+		Addresses: schema.CIDRList{mustCIDR(t, "10.55.0.2/24")},
+		MTU:       1280,
+		Peers:     []tun.PeerRouteConfig{{NodeID: peerA.NodeID, AllowedCIDRs: schema.CIDRList{mustCIDR(t, "10.55.0.1/32")}}},
+	}
+	if err := plugA.Provision(contract.ProvisionContext{Context: context.Background()}, cfgA); err != nil {
+		t.Fatalf("Provision A: %v", err)
+	}
+	if err := plugB.Provision(contract.ProvisionContext{Context: context.Background()}, cfgB); err != nil {
+		t.Fatalf("Provision B: %v", err)
+	}
+	plugA.BindNetworkHost(hostA)
+	plugB.BindNetworkHost(hostB)
+	if err := plugA.Start(context.Background()); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	defer func() { _ = plugA.Stop(context.Background()) }()
+	if err := plugB.Start(context.Background()); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	defer func() { _ = plugB.Stop(context.Background()) }()
+	time.Sleep(60 * time.Millisecond)
+
+	// Inject a 5000-byte packet (> 4224B read buffer), triggering io.ErrShortBuffer in MemoryTUNDevice.ReadPacket.
+	giant := buildIPv4Packet(netip.MustParseAddr("10.55.0.1"), netip.MustParseAddr("10.55.0.2"), bytes.Repeat([]byte("G"), 4980))
+	if err := memA.InjectInbound(giant); err != nil {
+		t.Fatalf("inject giant packet: %v", err)
+	}
+
+	// tunReadLoop MUST survive io.ErrShortBuffer and forward the next valid packet!
+	valid := buildIPv4Packet(netip.MustParseAddr("10.55.0.1"), netip.MustParseAddr("10.55.0.2"), []byte("survived-short-buffer"))
+	if err := memA.InjectInbound(valid); err != nil {
+		t.Fatalf("inject valid packet: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	got, err := memB.ReceiveOutbound(ctx)
+	if err != nil {
+		t.Fatalf("tunReadLoop died after io.ErrShortBuffer; ReceiveOutbound failed: %v", err)
+	}
+	if !bytes.Equal(got, valid) {
+		t.Fatalf("expected valid packet after io.ErrShortBuffer")
+	}
+	if st := plugA.Stats(); st.DroppedMTU < 1 {
+		t.Fatalf("expected DroppedMTU >= 1 on io.ErrShortBuffer, got %+v", st)
+	}
+}
+
+type frameTooLargeOnceChannel struct {
+	peer      model.PeerIdentity
+	mu        sync.Mutex
+	sentCount int
+	closed    bool
+	closeCh   chan struct{}
+	delivered chan []byte
+}
+
+func (c *frameTooLargeOnceChannel) ID() model.ChannelID            { return 1 }
+func (c *frameTooLargeOnceChannel) Spec() contract.ChannelOpenSpec { return contract.ChannelOpenSpec{} }
+func (c *frameTooLargeOnceChannel) Peer() model.PeerIdentity       { return c.peer }
+func (c *frameTooLargeOnceChannel) AsStream() (contract.HalfClosableStream, error) {
+	return nil, contract.ErrStreamNotSupported
+}
+func (c *frameTooLargeOnceChannel) Reset(uint32) error { return c.Close() }
+func (c *frameTooLargeOnceChannel) Close() error {
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.closeCh)
+	}
+	c.mu.Unlock()
+	return nil
+}
+func (c *frameTooLargeOnceChannel) SendEnvelope(_ context.Context, env contract.Envelope) error {
+	c.mu.Lock()
+	c.sentCount++
+	n := c.sentCount
+	c.mu.Unlock()
+	if n == 1 {
+		if env.Payload != nil {
+			env.Payload.Release()
+		}
+		return contract.ErrFrameTooLarge
+	}
+	if env.Payload != nil {
+		cp := append([]byte(nil), env.Payload.Bytes()...)
+		env.Payload.Release()
+		c.delivered <- cp
+	}
+	return nil
+}
+func (c *frameTooLargeOnceChannel) RecvEnvelope(ctx context.Context) (contract.Envelope, error) {
+	select {
+	case <-ctx.Done():
+		return contract.Envelope{}, ctx.Err()
+	case <-c.closeCh:
+		return contract.Envelope{}, contract.ErrClosed
+	}
+}
+
+type countingOpenHost struct {
+	testTUNHost
+	mu        sync.Mutex
+	openCalls int
+	ch        contract.Channel
+}
+
+func (h *countingOpenHost) OpenServiceChannel(_ context.Context, _ contract.OpenServiceRequest) (contract.Channel, error) {
+	h.mu.Lock()
+	h.openCalls++
+	ch := h.ch
+	h.mu.Unlock()
+	return ch, nil
+}
+
+func TestTUN_ErrFrameTooLargeKeepsChannelHealthy(t *testing.T) {
+	peerA := model.PeerIdentity{NodeID: "n_ftl_a", DisplayName: "A"}
+	peerB := model.PeerIdentity{NodeID: "n_ftl_b", DisplayName: "B"}
+	mockCh := &frameTooLargeOnceChannel{
+		peer:      peerB,
+		closeCh:   make(chan struct{}),
+		delivered: make(chan []byte, 4),
+	}
+	host := &countingOpenHost{
+		testTUNHost: testTUNHost{
+			local:   peerA,
+			peer:    peerB,
+			catalog: runtime.NewServiceCatalog(),
+		},
+		ch: mockCh,
+	}
+
+	memA := tun.NewMemoryTUNDevice("ftlA", 1280)
+	plugA := tun.NewWithDeviceFactory(func(opts tun.DeviceOptions) (tun.TUNDevice, error) { return memA, nil })
+	cfgA := &tun.Config{
+		ServiceID: "tun.ftl",
+		Addresses: schema.CIDRList{mustCIDR(t, "10.44.0.1/24")},
+		MTU:       1280,
+		Peers:     []tun.PeerRouteConfig{{NodeID: peerB.NodeID, AllowedCIDRs: schema.CIDRList{mustCIDR(t, "10.44.0.2/32")}}},
+	}
+	if err := plugA.Provision(contract.ProvisionContext{Context: context.Background()}, cfgA); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	plugA.BindNetworkHost(host)
+	if err := plugA.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = plugA.Stop(context.Background()) }()
+
+	pkt1 := buildIPv4Packet(netip.MustParseAddr("10.44.0.1"), netip.MustParseAddr("10.44.0.2"), []byte("too-large"))
+	pkt2 := buildIPv4Packet(netip.MustParseAddr("10.44.0.1"), netip.MustParseAddr("10.44.0.2"), []byte("still-open"))
+	_ = memA.InjectInbound(pkt1)
+	_ = memA.InjectInbound(pkt2)
+
+	select {
+	case got := <-mockCh.delivered:
+		if !bytes.Equal(got, pkt2) {
+			t.Fatalf("expected pkt2 on same channel")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for pkt2 after ErrFrameTooLarge")
+	}
+
+	host.mu.Lock()
+	opens := host.openCalls
+	host.mu.Unlock()
+	if opens != 1 {
+		t.Fatalf("expected channel to remain open (openCalls == 1), got %d", opens)
+	}
+	if st := plugA.Stats(); st.DroppedMTU < 1 {
+		t.Fatalf("expected DroppedMTU >= 1 on ErrFrameTooLarge, got %+v", st)
+	}
+}
+
+func TestTUN_ConcurrentAcceptChannelAndStopRace(t *testing.T) {
+	peerA := model.PeerIdentity{NodeID: "n_race_a", DisplayName: "RaceA"}
+	peerB := model.PeerIdentity{NodeID: "n_race_b", DisplayName: "RaceB"}
+
+	for iter := 0; iter < 15; iter++ {
+		hostA, hostB, cleanup := setupTUNMuxPair(t, peerA, peerB)
+		memB := tun.NewMemoryTUNDevice("raceB", 1280)
+		plugB := tun.NewWithDeviceFactory(func(opts tun.DeviceOptions) (tun.TUNDevice, error) { return memB, nil })
+		cfgB := &tun.Config{
+			ServiceID: "tun.race",
+			Addresses: schema.CIDRList{mustCIDR(t, "10.33.0.2/24")},
+			MTU:       1280,
+			Peers:     []tun.PeerRouteConfig{{NodeID: peerA.NodeID, AllowedCIDRs: schema.CIDRList{mustCIDR(t, "10.33.0.1/32")}}},
+		}
+		if err := plugB.Provision(contract.ProvisionContext{Context: context.Background()}, cfgB); err != nil {
+			t.Fatalf("Provision: %v", err)
+		}
+		plugB.BindNetworkHost(hostB)
+		if err := plugB.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			if ch, err := hostA.OpenServiceChannel(ctx, contract.OpenServiceRequest{
+				ServiceID:      "tun.race",
+				PreferredOwner: peerB.NodeID,
+			}); err == nil {
+				_ = ch.Close()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_ = plugB.Stop(context.Background())
+		}()
+		wg.Wait()
+		cleanup()
+	}
+}
+
 func TestTUN_DeterministicAutoSubnetMesh(t *testing.T) {
 	peerA := model.PeerIdentity{NodeID: "n_auto_alpha", DisplayName: "Alpha"}
 	peerB := model.PeerIdentity{NodeID: "n_auto_beta", DisplayName: "Beta"}

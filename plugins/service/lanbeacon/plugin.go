@@ -405,33 +405,25 @@ func (p *Plugin) startEntry(ctx context.Context, key serviceKey, desc model.Serv
 	entry.port = port
 	entry.addr = boundAddr
 
+	// If replacing an existing entry, stop it synchronously before publishing the replacement.
 	p.entriesMu.Lock()
+	prev, existed := p.entries[key]
+	if existed {
+		delete(p.entries, key)
+	}
+	p.entriesMu.Unlock()
+	if existed && prev != nil {
+		prev.stop()
+	}
+
+	// Start listener & beacon goroutines and announce local endpoint BEFORE exposing entry in p.entries,
+	// while Stop() waits for watchLoop (sole caller of startEntry) to exit before draining p.entries.
 	p.mu.Lock()
 	stopped := p.stopped
 	p.mu.Unlock()
-	if stopped {
-		p.entriesMu.Unlock()
+	if stopped || ctx.Err() != nil {
 		entry.stop()
 		return
-	}
-	if prev, exists := p.entries[key]; exists {
-		delete(p.entries, key)
-		go prev.stop()
-	}
-	p.entries[key] = entry
-	p.entriesMu.Unlock()
-
-	if h != nil {
-		h.AnnounceLocalEndpoint(fmt.Sprintf("beacon:%s/%s", key.owner, key.id), model.EndpointDesc{
-			Kind:      model.EndpointKindIP,
-			Value:     boundAddr,
-			Transport: proto,
-		})
-	}
-	if logger != nil {
-		logger.Info("lan_beacon started local listener and beacon",
-			"service_id", key.id, "owner", key.owner, "protocol", proto,
-			"listen", boundAddr, "beacon_target", cfg.BeaconTarget)
 	}
 
 	if entry.tcpLn != nil {
@@ -443,6 +435,24 @@ func (p *Plugin) startEntry(ctx context.Context, key serviceKey, desc model.Serv
 	}
 	entry.wg.Add(1)
 	go entry.beaconLoop()
+
+	if h != nil {
+		h.AnnounceLocalEndpoint(fmt.Sprintf("beacon:%s/%s", key.owner, key.id), model.EndpointDesc{
+			Kind:      model.EndpointKindIP,
+			Value:     boundAddr,
+			Transport: proto,
+		})
+	}
+
+	p.entriesMu.Lock()
+	p.entries[key] = entry
+	p.entriesMu.Unlock()
+
+	if logger != nil {
+		logger.Info("lan_beacon started local listener and beacon",
+			"service_id", key.id, "owner", key.owner, "protocol", proto,
+			"listen", boundAddr, "beacon_target", cfg.BeaconTarget)
+	}
 }
 
 func (p *Plugin) removeEntry(key serviceKey, logger *slog.Logger) {
@@ -623,6 +633,14 @@ func (e *serviceEntry) handleTCPConn(conn net.Conn) {
 
 func (e *serviceEntry) udpReadLoop() {
 	defer e.wg.Done()
+	e.plugin.mu.Lock()
+	maxClients := e.plugin.cfg.MaxUDPClients
+	logger := e.plugin.logger
+	e.plugin.mu.Unlock()
+	if maxClients <= 0 {
+		maxClients = defaultMaxUDPClients
+	}
+
 	buf := make([]byte, maxUDPPacketSize)
 	for {
 		n, clientAddr, err := e.udpPC.ReadFromUDPAddrPort(buf)
@@ -637,6 +655,14 @@ func (e *serviceEntry) udpReadLoop() {
 		}
 		sess := e.udpClients[clientAddr]
 		if sess == nil {
+			if len(e.udpClients) >= maxClients {
+				e.relaysMu.Unlock()
+				if logger != nil {
+					logger.Debug("lan_beacon dropped UDP datagram: max_udp_clients reached",
+						"service_id", e.key.id, "owner", e.key.owner, "client", clientAddr, "max_udp_clients", maxClients)
+				}
+				continue
+			}
 			sessCtx, sessCancel := context.WithCancel(e.ctx)
 			sess = &udpClientSession{
 				addr:   clientAddr,
@@ -839,23 +865,26 @@ func (p *Plugin) Stop(ctx context.Context) error {
 	h := p.host
 	p.mu.Unlock()
 
-	p.entriesMu.Lock()
-	entries := make([]*serviceEntry, 0, len(p.entries))
-	for k, e := range p.entries {
-		entries = append(entries, e)
-		delete(p.entries, k)
-	}
-	p.entriesMu.Unlock()
-
 	done := make(chan struct{})
 	go func() {
+		// Wait for watchLoop (sole mutator of p.entries & AnnounceLocalEndpoint) to exit first,
+		// preventing any concurrent startEntry/entry.wg.Add/AnnounceLocalEndpoint race.
+		p.wg.Wait()
+
+		p.entriesMu.Lock()
+		entries := make([]*serviceEntry, 0, len(p.entries))
+		for k, e := range p.entries {
+			entries = append(entries, e)
+			delete(p.entries, k)
+		}
+		p.entriesMu.Unlock()
+
 		for _, e := range entries {
 			e.stop()
 			if revoker, ok := h.(interface{ RevokeLocalEndpoint(name string) }); ok {
 				revoker.RevokeLocalEndpoint(fmt.Sprintf("beacon:%s/%s", e.key.owner, e.key.id))
 			}
 		}
-		p.wg.Wait()
 		if bconn != nil {
 			_ = bconn.Close()
 		}

@@ -12,6 +12,9 @@ import (
 	"ConnectWithMe/core/model"
 )
 
+// ErrBeaconPayloadTooLarge is returned when a rendered UDP beacon payload exceeds max_beacon_bytes.
+var ErrBeaconPayloadTooLarge = errors.New("service.lan_beacon: rendered beacon payload exceeds max_beacon_bytes")
+
 type templateVars struct {
 	Host     string
 	Port     int
@@ -20,40 +23,54 @@ type templateVars struct {
 	Desc     model.ServiceDescriptor
 }
 
-// renderPayload renders either the text payload_template or binary payload_hex_template.
+// renderPayload renders either the text payload_template or binary payload_hex_template,
+// enforcing cfg.MaxBeaconBytes (capped at maxUDPPayloadBytes = 65507).
 func renderPayload(cfg Config, vars templateVars) ([]byte, error) {
-	if cfg.PayloadTemplate != "" {
-		return []byte(renderTextTemplate(cfg.PayloadTemplate, vars)), nil
+	maxBytes := cfg.MaxBeaconBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxBeaconBytes
 	}
-	return renderHexTemplate(cfg.PayloadHexTemplate, vars)
-}
-
-func renderTextTemplate(tmpl string, vars templateVars) string {
-	return substitutePlaceholders(tmpl, func(expr string) (string, error) {
-		val := resolveTextExpr(expr, vars)
-		return val, nil
-	})
-}
-
-func renderHexTemplate(tmpl string, vars templateVars) ([]byte, error) {
-	var substErr error
-	rendered := substitutePlaceholders(tmpl, func(expr string) (string, error) {
-		val, err := resolveHexExpr(expr, vars)
-		if err != nil && substErr == nil {
-			substErr = err
+	if maxBytes > maxUDPPayloadBytes {
+		maxBytes = maxUDPPayloadBytes
+	}
+	if cfg.PayloadTemplate != "" {
+		s, err := renderTextTemplate(cfg.PayloadTemplate, vars, maxBytes)
+		if err != nil {
+			return nil, err
 		}
-		return val, err
+		return []byte(s), nil
+	}
+	return renderHexTemplate(cfg.PayloadHexTemplate, vars, maxBytes)
+}
+
+func renderTextTemplate(tmpl string, vars templateVars, maxBytes int) (string, error) {
+	return substitutePlaceholders(tmpl, maxBytes, func(expr string) (string, error) {
+		return resolveTextExpr(expr, vars), nil
 	})
-	if substErr != nil {
-		return nil, substErr
+}
+
+func renderHexTemplate(tmpl string, vars templateVars, maxBytes int) ([]byte, error) {
+	// Hex output is 2 hex chars per byte; allow whitespace padding inside template.
+	maxChars := maxBytes*2 + len(tmpl)
+	rendered, err := substitutePlaceholders(tmpl, maxChars, func(expr string) (string, error) {
+		return resolveHexExpr(expr, vars)
+	})
+	if err != nil {
+		return nil, err
 	}
 	cleaned := strings.Join(strings.Fields(rendered), "")
 	if cleaned == "" {
 		return nil, errors.New("rendered hex payload is empty")
 	}
+	if len(cleaned) > maxBytes*2 {
+		return nil, ErrBeaconPayloadTooLarge
+	}
 	b, err := hex.DecodeString(cleaned)
 	if err != nil {
 		return nil, fmt.Errorf("decode rendered hex payload: %w", err)
+	}
+	if len(b) > maxBytes {
+		return nil, ErrBeaconPayloadTooLarge
 	}
 	return b, nil
 }
@@ -71,35 +88,57 @@ func validateHexTemplate(tmpl string) error {
 			Metadata:  map[string]any{"sample": "value"},
 		},
 	}
-	_, err := renderHexTemplate(tmpl, sample)
+	_, err := renderHexTemplate(tmpl, sample, maxUDPPayloadBytes)
 	return err
 }
 
-func substitutePlaceholders(tmpl string, fn func(expr string) (string, error)) string {
+func substitutePlaceholders(tmpl string, maxLen int, fn func(expr string) (string, error)) (string, error) {
 	var b strings.Builder
-	b.Grow(len(tmpl) + 32)
+	initCap := len(tmpl) + 32
+	if maxLen > 0 && initCap > maxLen {
+		initCap = maxLen
+	}
+	b.Grow(initCap)
+
+	writeBounded := func(s string) error {
+		if maxLen > 0 && b.Len()+len(s) > maxLen {
+			return ErrBeaconPayloadTooLarge
+		}
+		b.WriteString(s)
+		return nil
+	}
+
 	i := 0
 	for i < len(tmpl) {
 		start := strings.Index(tmpl[i:], "{{")
 		if start == -1 {
-			b.WriteString(tmpl[i:])
+			if err := writeBounded(tmpl[i:]); err != nil {
+				return "", err
+			}
 			break
 		}
-		b.WriteString(tmpl[i : i+start])
+		if err := writeBounded(tmpl[i : i+start]); err != nil {
+			return "", err
+		}
 		rest := tmpl[i+start+2:]
 		end := strings.Index(rest, "}}")
 		if end == -1 {
-			b.WriteString(tmpl[i+start:])
+			if err := writeBounded(tmpl[i+start:]); err != nil {
+				return "", err
+			}
 			break
 		}
 		expr := strings.TrimSpace(rest[:end])
 		val, err := fn(expr)
-		if err == nil {
-			b.WriteString(val)
+		if err != nil {
+			return "", err
+		}
+		if err := writeBounded(val); err != nil {
+			return "", err
 		}
 		i = i + start + 2 + end + 2
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 func resolveTextExpr(expr string, vars templateVars) string {

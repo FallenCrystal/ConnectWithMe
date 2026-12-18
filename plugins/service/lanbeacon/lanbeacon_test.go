@@ -667,3 +667,264 @@ func TestLANBeacon_HexTemplateAndUDPForwarding(t *testing.T) {
 		t.Fatalf("second Stop: %v", err)
 	}
 }
+
+func TestLANBeacon_OversizedMetadataCapped(t *testing.T) {
+	hostSide, clientSide, cleanupMux := setupMuxPair(t)
+	defer cleanupMux()
+
+	recvAddr, _ := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
+	beaconRx, err := net.ListenUDP("udp4", recvAddr)
+	if err != nil {
+		t.Fatalf("listen beacon rx: %v", err)
+	}
+	defer func() { _ = beaconRx.Close() }()
+
+	p := lanbeacon.New()
+	cfg := &lanbeacon.Config{
+		ServiceID:       "capped-room",
+		BindAddress:     "127.0.0.1:0",
+		BeaconTarget:    beaconRx.LocalAddr().String(),
+		BeaconInterval:  schema.Duration(50 * time.Millisecond),
+		MaxBeaconBytes:  128,
+		PayloadTemplate: "PORT={{port}} MOTD={{meta.motd}}",
+	}
+	if err := p.Provision(contract.ProvisionContext{Context: context.Background()}, cfg); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	p.BindNetworkHost(clientSide)
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = p.Stop(context.Background()) }()
+
+	// Publish service with huge untrusted metadata (32 KiB) -> must NOT emit oversized beacon!
+	unpub, err := hostSide.PublishService(model.ServiceDescriptor{
+		ServiceID:      "capped-room",
+		Kind:           "tcp.forward",
+		Delivery:       model.DeliveryReliableOrdered,
+		AcceptedProtos: []string{model.ProtoRawBytes},
+		Metadata:       map[string]any{"motd": strings.Repeat("Z", 32*1024)},
+		Version:        1,
+	}, nil, func(_ context.Context, ch contract.Channel) { _ = ch.Close() })
+	if err != nil {
+		t.Fatalf("publish oversized metadata service: %v", err)
+	}
+	defer unpub()
+
+	buf := make([]byte, 4096)
+	_ = beaconRx.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if n, _, err := beaconRx.ReadFromUDP(buf); err == nil {
+		t.Fatalf("expected oversized beacon to be suppressed, but received %d bytes", n)
+	}
+
+	// Update metadata to fit within max_beacon_bytes -> beacon must now emit cleanly!
+	_, err = hostSide.PublishService(model.ServiceDescriptor{
+		ServiceID:      "capped-room",
+		Kind:           "tcp.forward",
+		Delivery:       model.DeliveryReliableOrdered,
+		AcceptedProtos: []string{model.ProtoRawBytes},
+		Metadata:       map[string]any{"motd": "small-ok"},
+		Version:        2,
+	}, nil, func(_ context.Context, ch contract.Channel) { _ = ch.Close() })
+	if err != nil {
+		t.Fatalf("publish small metadata update: %v", err)
+	}
+
+	_ = beaconRx.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, _, err := beaconRx.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("expected valid beacon after metadata shrunk: %v", err)
+	}
+	if !strings.Contains(string(buf[:n]), "MOTD=small-ok") {
+		t.Fatalf("unexpected beacon payload: %q", string(buf[:n]))
+	}
+}
+
+func TestLANBeacon_UDPClientCapEnforced(t *testing.T) {
+	hostSide, clientSide, cleanupMux := setupMuxPair(t)
+	defer cleanupMux()
+
+	recvAddr, _ := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
+	beaconRx, err := net.ListenUDP("udp4", recvAddr)
+	if err != nil {
+		t.Fatalf("listen beacon rx: %v", err)
+	}
+	defer func() { _ = beaconRx.Close() }()
+
+	var openCountMu sync.Mutex
+	openCount := 0
+	unpub, err := hostSide.PublishService(model.ServiceDescriptor{
+		ServiceID:      "udp-capped",
+		Kind:           "udp.forward",
+		Delivery:       model.DeliveryUnreliableMessage,
+		AcceptedProtos: []string{model.ProtoRawDatagram},
+		Version:        1,
+	}, nil, func(_ context.Context, ch contract.Channel) {
+		openCountMu.Lock()
+		openCount++
+		openCountMu.Unlock()
+		defer func() { _ = ch.Close() }()
+		for {
+			env, err := ch.RecvEnvelope(context.Background())
+			if err != nil {
+				return
+			}
+			out := model.AcquireBuffer(env.Payload.Len())
+			copy(out.Bytes(), env.Payload.Bytes())
+			env.Payload.Release()
+			if err := ch.SendEnvelope(context.Background(), contract.Envelope{
+				Proto:   model.ProtoRawDatagram,
+				Payload: out,
+			}); err != nil {
+				return
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("publish udp-capped: %v", err)
+	}
+	defer unpub()
+
+	p := lanbeacon.New()
+	cfg := &lanbeacon.Config{
+		ServiceID:       "udp-capped",
+		BindAddress:     "127.0.0.1:0",
+		BeaconTarget:    beaconRx.LocalAddr().String(),
+		BeaconInterval:  schema.Duration(50 * time.Millisecond),
+		UDPIdleTimeout:  schema.Duration(10 * time.Second),
+		MaxUDPClients:   2,
+		PayloadTemplate: "{{port}}",
+	}
+	if err := p.Provision(contract.ProvisionContext{Context: context.Background()}, cfg); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	p.BindNetworkHost(clientSide)
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = p.Stop(context.Background()) }()
+
+	buf := make([]byte, 256)
+	_ = beaconRx.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, _, err := beaconRx.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read beacon: %v", err)
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil || port <= 0 {
+		t.Fatalf("invalid beacon port: %q", string(buf[:n]))
+	}
+	targetUDP, _ := net.ResolveUDPAddr("udp4", fmt.Sprintf("127.0.0.1:%d", port))
+
+	// First 2 distinct UDP clients must succeed.
+	var conns []*net.UDPConn
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	for i := 0; i < 2; i++ {
+		c, err := net.DialUDP("udp4", nil, targetUDP)
+		if err != nil {
+			t.Fatalf("dial client %d: %v", i, err)
+		}
+		conns = append(conns, c)
+		msg := fmt.Sprintf("client-%d", i)
+		if _, err := c.Write([]byte(msg)); err != nil {
+			t.Fatalf("write client %d: %v", i, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		rn, err := c.Read(buf)
+		if err != nil {
+			t.Fatalf("read client %d reply: %v", i, err)
+		}
+		if string(buf[:rn]) != msg {
+			t.Fatalf("client %d reply = %q, want %q", i, string(buf[:rn]), msg)
+		}
+	}
+
+	// Clients 3, 4, 5 exceed max_udp_clients=2 and must be dropped without opening new channels!
+	for i := 2; i < 5; i++ {
+		c, err := net.DialUDP("udp4", nil, targetUDP)
+		if err != nil {
+			t.Fatalf("dial excess client %d: %v", i, err)
+		}
+		conns = append(conns, c)
+		_, _ = c.Write([]byte("dropped"))
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	openCountMu.Lock()
+	gotOpens := openCount
+	openCountMu.Unlock()
+	if gotOpens > 2 {
+		t.Fatalf("UDP client cap violated: opened %d channels, max_udp_clients=2", gotOpens)
+	}
+}
+
+func TestLANBeacon_StartEntryAndStopRaceStress(t *testing.T) {
+	recvAddr, _ := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
+	beaconRx, err := net.ListenUDP("udp4", recvAddr)
+	if err != nil {
+		t.Fatalf("listen beacon rx: %v", err)
+	}
+	defer func() { _ = beaconRx.Close() }()
+
+	for iter := 0; iter < 20; iter++ {
+		cat := runtime.NewServiceCatalog()
+		host := &testServiceHost{
+			local:   model.PeerIdentity{NodeID: "n_client"},
+			catalog: cat,
+		}
+		p := lanbeacon.New()
+		cfg := &lanbeacon.Config{
+			ServicePrefix:   "stress-",
+			BindAddress:     "127.0.0.1:0",
+			BeaconTarget:    beaconRx.LocalAddr().String(),
+			BeaconInterval:  schema.Duration(20 * time.Millisecond),
+			PayloadTemplate: "{{service_id}}:{{port}}",
+		}
+		if err := p.Provision(contract.ProvisionContext{Context: context.Background()}, cfg); err != nil {
+			t.Fatalf("Provision: %v", err)
+		}
+		p.BindNetworkHost(host)
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		// Concurrently publish/update/remove services while calling Stop!
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				id := model.ServiceID(fmt.Sprintf("stress-%d", i))
+				cat.Upsert(model.ServiceDescriptor{
+					ServiceID:      id,
+					OwnerNode:      "n_remote",
+					Kind:           "tcp.forward",
+					Delivery:       model.DeliveryReliableOrdered,
+					AcceptedProtos: []string{model.ProtoRawBytes},
+					Version:        uint64(i + 1),
+				})
+				if i%2 == 0 {
+					cat.Remove("n_remote", id)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Duration(iter%5) * time.Millisecond)
+			_ = p.Stop(context.Background())
+		}()
+		wg.Wait()
+
+		// After Stop completes, no announced endpoints should remain un-revoked.
+		host.annMu.Lock()
+		remaining := len(host.announced)
+		host.annMu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("iter %d: %d local endpoints remained announced after Stop", iter, remaining)
+		}
+	}
+}

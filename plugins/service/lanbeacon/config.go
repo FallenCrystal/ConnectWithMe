@@ -25,6 +25,9 @@ const (
 	defaultBeaconInterval = 1500 * time.Millisecond
 	defaultUDPIdleTimeout = 60 * time.Second
 	defaultMulticastTTL   = 1
+	defaultMaxUDPClients  = 1024
+	defaultMaxBeaconBytes = 8192
+	maxUDPPayloadBytes    = 65507
 	maxUDPPacketSize      = 65535
 	udpClientQueueDepth   = 64
 
@@ -61,6 +64,8 @@ type Config struct {
 	PayloadTemplate    string            `json:"payload_template,omitempty" jsonschema:"description=文本格式信标模板，支持 {{port}}、{{host}}、{{addr}}、{{service_id}}、{{owner_node}}、{{kind}}、{{protocol}}、{{meta.<key>}} 占位符（与 payload_hex_template 二选一）"`
 	PayloadHexTemplate string            `json:"payload_hex_template,omitempty" jsonschema:"description=二进制十六进制信标模板，支持 {{port_u16be}}、{{port_u16le}}、{{port_ascii_hex}}、{{service_id_hex}}、{{owner_node_hex}}、{{meta_hex.<key>}} 等变量（与 payload_template 二选一）"`
 	MulticastTTL       int               `json:"multicast_ttl,omitempty" jsonschema:"default=1,minimum=1,maximum=255,description=当 beacon_target 为组播地址时的 IP TTL 跳数（默认 1，仅限局域网）"`
+	MaxUDPClients      int               `json:"max_udp_clients,omitempty" jsonschema:"default=1024,minimum=1,maximum=65535,description=单个本地 UDP 监听器允许的最大并发客户端会话数（防止伪造源地址耗尽资源）"`
+	MaxBeaconBytes     int               `json:"max_beacon_bytes,omitempty" jsonschema:"default=8192,minimum=1,maximum=65507,description=渲染后单条 UDP 发现信标载荷的最大字节数（上限 65507）"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -73,6 +78,8 @@ func defaultConfig() *Config {
 		UDPIdleTimeout: schema.Duration(defaultUDPIdleTimeout),
 		BeaconInterval: schema.Duration(defaultBeaconInterval),
 		MulticastTTL:   defaultMulticastTTL,
+		MaxUDPClients:  defaultMaxUDPClients,
+		MaxBeaconBytes: defaultMaxBeaconBytes,
 	}
 }
 
@@ -94,6 +101,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.MulticastTTL == 0 {
 		c.MulticastTTL = defaultMulticastTTL
+	}
+	if c.MaxUDPClients == 0 {
+		c.MaxUDPClients = defaultMaxUDPClients
+	}
+	if c.MaxBeaconBytes == 0 {
+		c.MaxBeaconBytes = defaultMaxBeaconBytes
 	}
 }
 
@@ -163,6 +176,12 @@ func (c *Config) Validate() error {
 	}
 	if cfg.MulticastTTL < 1 || cfg.MulticastTTL > 255 {
 		return fmt.Errorf("%s: multicast_ttl %d out of range [1, 255]", TypeLANBeacon, cfg.MulticastTTL)
+	}
+	if cfg.MaxUDPClients < 1 || cfg.MaxUDPClients > 65535 {
+		return fmt.Errorf("%s: max_udp_clients %d out of range [1, 65535]", TypeLANBeacon, cfg.MaxUDPClients)
+	}
+	if cfg.MaxBeaconBytes < 1 || cfg.MaxBeaconBytes > maxUDPPayloadBytes {
+		return fmt.Errorf("%s: max_beacon_bytes %d out of range [1, %d]", TypeLANBeacon, cfg.MaxBeaconBytes, maxUDPPayloadBytes)
 	}
 
 	hasText := cfg.PayloadTemplate != ""

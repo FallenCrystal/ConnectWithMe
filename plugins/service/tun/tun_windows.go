@@ -83,6 +83,8 @@ type windowsTUN struct {
 	api        *wintunAPI
 	name       string
 	mtu        int
+	ioMu       sync.RWMutex // RLock held by ReadPacket/WritePacket; Lock held by Close before freeing native handles
+	writeMu    sync.Mutex   // Serializes WintunAllocateSendPacket/WintunSendPacket ring access
 	adapter    uintptr
 	session    uintptr
 	readEvent  windows.Handle
@@ -180,6 +182,12 @@ func wintunSlice(addr uintptr, size uint32) []byte {
 }
 
 func (d *windowsTUN) ReadPacket(buf []byte) (int, error) {
+	d.ioMu.RLock()
+	defer d.ioMu.RUnlock()
+
+	if d.closed.Load() || d.session == 0 {
+		return 0, io.EOF
+	}
 	handles := []windows.Handle{d.readEvent, d.closeEvent}
 	for {
 		if d.closed.Load() {
@@ -204,7 +212,7 @@ func (d *windowsTUN) ReadPacket(buf []byte) (int, error) {
 			if err != nil {
 				return 0, err
 			}
-			if waitRes == windows.WAIT_OBJECT_0+1 {
+			if waitRes == windows.WAIT_OBJECT_0+1 || d.closed.Load() {
 				return 0, io.EOF
 			}
 			continue
@@ -214,11 +222,21 @@ func (d *windowsTUN) ReadPacket(buf []byte) (int, error) {
 }
 
 func (d *windowsTUN) WritePacket(pkt []byte) (int, error) {
-	if d.closed.Load() {
+	d.ioMu.RLock()
+	defer d.ioMu.RUnlock()
+
+	if d.closed.Load() || d.session == 0 {
 		return 0, io.ErrClosedPipe
 	}
 	if len(pkt) == 0 {
 		return 0, errors.New("empty IP packet")
+	}
+
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
+	if d.closed.Load() || d.session == 0 {
+		return 0, io.ErrClosedPipe
 	}
 	pktPtr, _, callErr := d.api.allocateSendPacket.Call(d.session, uintptr(uint32(len(pkt))))
 	if pktPtr == 0 {
@@ -232,8 +250,17 @@ func (d *windowsTUN) WritePacket(pkt []byte) (int, error) {
 
 func (d *windowsTUN) Close() error {
 	d.once.Do(func() {
+		// Signal closure and wake any blocked ReadPacket before taking exclusive ioMu.
+		// d.closeEvent remains valid until ioMu.Lock() succeeds below.
 		d.closed.Store(true)
-		_ = windows.SetEvent(d.closeEvent)
+		if d.closeEvent != 0 {
+			_ = windows.SetEvent(d.closeEvent)
+		}
+
+		// Wait for all in-flight ReadPacket/WritePacket calls to exit before releasing native Wintun handles.
+		d.ioMu.Lock()
+		defer d.ioMu.Unlock()
+
 		if d.session != 0 {
 			_, _, _ = d.api.endSession.Call(d.session)
 			d.session = 0
