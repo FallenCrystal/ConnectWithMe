@@ -248,3 +248,106 @@ func TestNoiseReload_PeersFile_RestartEscalation_RosterBroadcast_ZeroKeyLeak(t *
 		t.Fatalf("SECURITY VIOLATION: private key leaked into slog output!\n%s", logs)
 	}
 }
+
+func TestNoiseReload_AnchorRevocationPrunesRosterPeers(t *testing.T) {
+	dir := t.TempDir()
+	localKeyPath := filepath.Join(dir, "local.cwmkey")
+	localPriv, _, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteKeyFile(localKeyPath, "client", localPriv); err != nil {
+		t.Fatal(err)
+	}
+
+	_, pubAnchor1, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pubAnchor2, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pubPeerX, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pubPeerY, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	idAnchor1 := DeriveNodeID(pubAnchor1)
+	idAnchor2 := DeriveNodeID(pubAnchor2)
+	idPeerX := DeriveNodeID(pubPeerX)
+	idPeerY := DeriveNodeID(pubPeerY)
+
+	p := New()
+	pctx := contract.ProvisionContext{Context: context.Background()}
+	cfg1 := &Config{
+		KeyFile:      schema.FilePath(localKeyPath),
+		AcceptRoster: true,
+		TrustedHosts: []PeerEntry{
+			{Name: "Anchor1", PublicKey: EncodeKey(pubAnchor1)},
+			{Name: "Anchor2", PublicKey: EncodeKey(pubAnchor2)},
+		},
+	}
+	if err := p.Provision(pctx, cfg1); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+
+	sendRoster := func(from model.NodeID, ver uint64, entries []rosterEntry) {
+		payload, err := json.Marshal(rosterMessage{Version: ver, Peers: entries})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.handleRosterSignal(context.Background(), contract.SignalMessage{
+			From:      from,
+			Namespace: RosterNamespace,
+			Payload:   payload,
+		})
+	}
+
+	// Anchor1 publishes PeerX; Anchor2 publishes PeerY. Both should be authorized.
+	sendRoster(idAnchor1, 5, []rosterEntry{{Name: "PeerX", PublicKey: EncodeKey(pubPeerX)}})
+	sendRoster(idAnchor2, 3, []rosterEntry{{Name: "PeerY", PublicKey: EncodeKey(pubPeerY)}})
+
+	if _, ok := p.LookupPeer(idPeerX); !ok {
+		t.Fatal("PeerX learned from Anchor1 should be authorized")
+	}
+	if _, ok := p.LookupPeer(idPeerY); !ok {
+		t.Fatal("PeerY learned from Anchor2 should be authorized")
+	}
+
+	// Reload: disable Anchor1 while keeping AcceptRoster=true and Anchor2 active.
+	cfg2 := &Config{
+		KeyFile:      schema.FilePath(localKeyPath),
+		AcceptRoster: true,
+		TrustedHosts: []PeerEntry{
+			{Name: "Anchor1", PublicKey: EncodeKey(pubAnchor1), Disabled: true},
+			{Name: "Anchor2", PublicKey: EncodeKey(pubAnchor2)},
+		},
+	}
+	if err := p.Reload(pctx, cfg2); err != nil {
+		t.Fatalf("Reload disabling Anchor1: %v", err)
+	}
+
+	if _, ok := p.LookupPeer(idAnchor1); ok {
+		t.Fatal("Anchor1 should be unauthorized after disabled:true")
+	}
+	if _, ok := p.LookupPeer(idPeerX); ok {
+		t.Fatal("PeerX learned solely from revoked Anchor1 MUST be pruned immediately on Reload")
+	}
+	if _, ok := p.LookupPeer(idPeerY); !ok {
+		t.Fatal("PeerY learned from surviving Anchor2 must remain authorized")
+	}
+
+	// Re-enabling Anchor1 later should have pruned its stale rosterVer (so version 1 is accepted).
+	if err := p.Reload(pctx, cfg1); err != nil {
+		t.Fatalf("Reload re-enabling Anchor1: %v", err)
+	}
+	sendRoster(idAnchor1, 1, []rosterEntry{{Name: "PeerX", PublicKey: EncodeKey(pubPeerX)}})
+	if _, ok := p.LookupPeer(idPeerX); !ok {
+		t.Fatal("PeerX should be accepted at version 1 after Anchor1's stale rosterVer was pruned")
+	}
+}

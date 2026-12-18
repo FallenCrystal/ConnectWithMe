@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,10 @@ import (
 	"time"
 
 	"ConnectWithMe/cmd/cwm/adminipc"
+	"ConnectWithMe/core/config"
+	"ConnectWithMe/core/contract"
+	"ConnectWithMe/core/registry"
+	"ConnectWithMe/templates"
 	"github.com/spf13/cobra"
 )
 
@@ -233,5 +238,95 @@ func TestUpAndReload_IPC_Invalid422ZeroDisruption_LogLevel_FileWatch(t *testing.
 	cancel()
 	if exitCode := <-done; exitCode != 0 {
 		t.Fatalf("cwm up graceful shutdown exit=%d, stderr=%s", exitCode, errBuf.String())
+	}
+}
+
+func TestLiveReloader_BeginShutdownCancelsInFlightBackgroundReloadAndUnblocksQueuedIPC(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "host.cwmkey")
+	code, _, stderr := runCLI(t, "tool", "auth.noise", "keygen", "--name", "ShutdownHost", "--out", keyPath)
+	if code != 0 {
+		t.Fatalf("keygen failed: %s", stderr)
+	}
+	profilePath := filepath.Join(dir, "host.jsonc")
+	if err := os.WriteFile(profilePath, []byte(`{
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+  "networks": [
+    {
+      "id": "main",
+      "auth": { "type": "auth.noise", "config": { "key_file": "./host.cwmkey" } }
+    }
+  ]
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	workerCtx, cancelWorker := context.WithCancel(runCtx)
+	defer cancelWorker()
+
+	enteredSlowReload := make(chan struct{})
+	reloader := &liveReloader{
+		loadOpts: config.LoadOptions{
+			ProfilePath: profilePath,
+			EnvLookup:   os.LookupEnv,
+			BuiltinFS:   templates.FS,
+			Registry:    registry.Default(),
+		},
+		runCtx:       runCtx,
+		cancelWorker: cancelWorker,
+		triggerCh:    make(chan string, 1),
+		reloadEngineFn: func(ctx context.Context, _ *config.LoadResult, _ string) (contract.ConfigReloadedEvent, error) {
+			close(enteredSlowReload)
+			<-ctx.Done()
+			return contract.ConfigReloadedEvent{}, ctx.Err()
+		},
+	}
+
+	// Simulate background worker executing a slow reload holding execMu.
+	bgDone := make(chan error, 1)
+	go func() {
+		reloadCtx, cancel := context.WithTimeout(workerCtx, 15*time.Second)
+		defer cancel()
+		_, err := reloader.Reload(reloadCtx, "watch")
+		bgDone <- err
+	}()
+
+	<-enteredSlowReload
+
+	// Simulate an IPC POST /v1/reload arriving and blocking on r.execMu.Lock().
+	ipcDone := make(chan error, 1)
+	go func() {
+		_, err := reloader.Reload(context.Background(), "ipc")
+		ipcDone <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// BeginShutdown() MUST cancel workerCtx immediately so both background reload and queued IPC unblock promptly!
+	start := time.Now()
+	reloader.BeginShutdown()
+
+	select {
+	case err := <-bgDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("background reload err = %v, want context.Canceled", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("BeginShutdown did not cancel in-flight background reload promptly")
+	}
+
+	select {
+	case err := <-ipcDone:
+		if !errors.Is(err, adminipc.ErrReloadConflict) {
+			t.Fatalf("queued IPC reload err = %v, want adminipc.ErrReloadConflict", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("queued IPC reload did not unblock promptly after BeginShutdown")
+	}
+
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("BeginShutdown unblocking took %v, expected < 500ms", elapsed)
 	}
 }

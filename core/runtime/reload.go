@@ -735,7 +735,28 @@ func (e *EngineRuntime) stageKeptNetwork(
 		id := resolveEnvelopeID(ddp.Envelope, i)
 		seenNewDiscIDs[id] = true
 		oldD, existed := oldDiscByID[id]
-		if existed && oldD.plugin != nil && oldD.plugin.Type() == ddp.Spec.Type {
+
+		socketTouched := false
+		if srp, ok := ddp.Config.(contract.SocketRefProvider); ok {
+			for _, sid := range srp.ReferencedSockets() {
+				if plan.rebuiltSockets[sid] || plan.removedSockets[sid] {
+					socketTouched = true
+					break
+				}
+			}
+		}
+		if !socketTouched && existed {
+			if srp, ok := oldD.dp.Config.(contract.SocketRefProvider); ok {
+				for _, sid := range srp.ReferencedSockets() {
+					if plan.rebuiltSockets[sid] || plan.removedSockets[sid] {
+						socketTouched = true
+						break
+					}
+				}
+			}
+		}
+
+		if existed && !socketTouched && oldD.plugin != nil && oldD.plugin.Type() == ddp.Spec.Type {
 			if pluginConfigEqual(oldD.dp, ddp) && !mustReloadExternalFile(oldD.plugin, ddp) {
 				plan.discovery = append(plan.discovery, stagedDiscovery{
 					id:       id,
@@ -1015,10 +1036,23 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 		return nil
 	}
 
+	unregisterConnectors := func(spec contract.PluginSpec) {
+		if len(spec.Connectors) == 0 {
+			return
+		}
+		rt.mu.Lock()
+		for _, cs := range spec.Connectors {
+			delete(rt.Connectors, cs.HandlerType)
+		}
+		rt.mu.Unlock()
+	}
+
 	// =========================================================================
 	// Step 2.1: auth live reload & immediate revocation reconciliation.
 	// =========================================================================
+	authReloaded := false
 	if rel, ok := rt.Auth.(contract.Reloadable); ok {
+		authReloaded = true
 		authID := rt.authID
 		if authID == "" {
 			authID = resolveEnvelopeID(newDN.Auth.Envelope, 0)
@@ -1124,12 +1158,15 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 	rt.DefaultOutbound = nextDefaultOut
 	rt.mu.Unlock()
 
-	// Before closing rebuilt/removed packet sockets, close any inbound listeners referencing them.
+	// Before closing rebuilt/removed packet sockets, close any inbound listeners and stop any
+	// discovery plugins referencing them so none stay subscribed to closed sockets.
 	closedInboundsBySocket := make(map[string]bool)
+	stoppedDiscBySocket := make(map[string]bool)
 	if len(plan.rebuiltSockets) > 0 || len(plan.removedSockets) > 0 {
 		updated = true
 		rt.mu.RLock()
 		curInbounds := slices.Clone(rt.Inbounds)
+		curDiscovery := slices.Clone(rt.Discovery)
 		rt.mu.RUnlock()
 		for _, inb := range curInbounds {
 			if srp, ok := inb.transportDP.Config.(contract.SocketRefProvider); ok {
@@ -1137,6 +1174,20 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 					if plan.rebuiltSockets[sid] || plan.removedSockets[sid] {
 						_ = inb.listener.Close()
 						closedInboundsBySocket[inb.id] = true
+						break
+					}
+				}
+			}
+		}
+		for _, disc := range curDiscovery {
+			if srp, ok := disc.dp.Config.(contract.SocketRefProvider); ok {
+				for _, sid := range srp.ReferencedSockets() {
+					if plan.rebuiltSockets[sid] || plan.removedSockets[sid] {
+						if st, ok := disc.plugin.(contract.Stopper); ok {
+							_ = st.Stop(opCtx)
+						}
+						unregisterConnectors(disc.dp.Spec)
+						stoppedDiscBySocket[disc.id] = true
 						break
 					}
 				}
@@ -1348,8 +1399,16 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 			case inboundDecSwapChain:
 				updated = true
 				newDecs := make([]contract.LinkDecoratorPlugin, 0, len(si.newDecorators))
+				stopNewDecs := func() {
+					for i := len(newDecs) - 1; i >= 0; i-- {
+						if st, ok := newDecs[i].(contract.Stopper); ok {
+							_ = st.Stop(opCtx)
+						}
+					}
+				}
 				for _, sd := range si.newDecorators {
 					if sErr := bindAndStart(sd.pluginType, sd.id, sd.plugin); sErr != nil {
+						stopNewDecs()
 						return updated, false, revokedPeers, sErr
 					}
 					newDecs = append(newDecs, sd.plugin.(contract.LinkDecoratorPlugin))
@@ -1385,8 +1444,16 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 				}
 			}
 			newDecs := make([]contract.LinkDecoratorPlugin, 0, len(si.newDecorators))
+			stopNewDecs := func() {
+				for i := len(newDecs) - 1; i >= 0; i-- {
+					if st, ok := newDecs[i].(contract.Stopper); ok {
+						_ = st.Stop(opCtx)
+					}
+				}
+			}
 			for _, sd := range si.newDecorators {
 				if sErr := bindAndStart(sd.pluginType, sd.id, sd.plugin); sErr != nil {
+					stopNewDecs()
 					return updated, false, revokedPeers, sErr
 				}
 				newDecs = append(newDecs, sd.plugin.(contract.LinkDecoratorPlugin))
@@ -1405,6 +1472,10 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 			}
 			if rtStarted {
 				if lErr := mi.listener.Listen(rtRunCtx, rt.inboundCallback(mi)); lErr != nil {
+					if st, ok := mi.listener.(contract.Stopper); ok {
+						_ = st.Stop(opCtx)
+					}
+					stopNewDecs()
 					return updated, false, revokedPeers, fmt.Errorf("runtime: start inbound %q: %w", si.id, lErr)
 				}
 			}
@@ -1418,16 +1489,6 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 	// =========================================================================
 	// Step 2.5: discovery reconciliation.
 	// =========================================================================
-	unregisterConnectors := func(spec contract.PluginSpec) {
-		if len(spec.Connectors) == 0 {
-			return
-		}
-		rt.mu.Lock()
-		for _, cs := range spec.Connectors {
-			delete(rt.Connectors, cs.HandlerType)
-		}
-		rt.mu.Unlock()
-	}
 	registerConnectors := func(spec contract.PluginSpec, p contract.Plugin) {
 		if cp, ok := p.(contract.ConnectorProvider); ok {
 			rt.mu.Lock()
@@ -1442,10 +1503,12 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 
 	for _, rmDisc := range plan.removedDisc {
 		updated = true
-		if st, ok := rmDisc.plugin.(contract.Stopper); ok {
-			_ = st.Stop(opCtx)
+		if !stoppedDiscBySocket[rmDisc.id] {
+			if st, ok := rmDisc.plugin.(contract.Stopper); ok {
+				_ = st.Stop(opCtx)
+			}
+			unregisterConnectors(rmDisc.dp.Spec)
 		}
-		unregisterConnectors(rmDisc.dp.Spec)
 	}
 
 	nextDiscovery := make([]mountedDiscovery, 0, len(plan.discovery))
@@ -1487,7 +1550,7 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 			}
 		case actionReplace, actionAdd:
 			updated = true
-			if sd.action == actionReplace {
+			if sd.action == actionReplace && !stoppedDiscBySocket[sd.id] {
 				if st, ok := sd.oldEntry.plugin.(contract.Stopper); ok {
 					_ = st.Stop(opCtx)
 				}
@@ -1544,15 +1607,24 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 			if errors.Is(rErr, contract.ErrReloadRequiresRestart) {
 				stopMountedService(ss.oldEntry)
 				newCodecs := make([]contract.ProtocolCodecPlugin, 0, len(ss.codecDPs))
+				stopNewCodecs := func() {
+					for i := len(newCodecs) - 1; i >= 0; i-- {
+						if st, ok := newCodecs[i].(contract.Stopper); ok {
+							_ = st.Stop(opCtx)
+						}
+					}
+				}
 				for ci, cdp := range ss.codecDPs {
 					cInst := cdp.Spec.NewPlugin()
 					cID := resolveEnvelopeID(cdp.Envelope, ci)
 					if prov, ok := cInst.(contract.Provisioner); ok {
 						if pErr := prov.Provision(makePctx(cdp.Spec.Type, cID, ss.mountID, nil), cdp.Config); pErr != nil {
+							stopNewCodecs()
 							return updated, false, revokedPeers, pErr
 						}
 					}
 					if sErr := bindAndStart(cdp.Spec.Type, cID, cInst); sErr != nil {
+						stopNewCodecs()
 						return updated, false, revokedPeers, sErr
 					}
 					newCodecs = append(newCodecs, cInst.(contract.ProtocolCodecPlugin))
@@ -1560,10 +1632,12 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 				sInst := ss.serviceDP.Spec.NewPlugin()
 				if prov, ok := sInst.(contract.Provisioner); ok {
 					if pErr := prov.Provision(makePctx(ss.serviceDP.Spec.Type, ss.pluginID, ss.mountID, newCodecs), ss.serviceDP.Config); pErr != nil {
+						stopNewCodecs()
 						return updated, false, revokedPeers, pErr
 					}
 				}
 				if sErr := bindAndStart(ss.serviceDP.Spec.Type, ss.pluginID, sInst); sErr != nil {
+					stopNewCodecs()
 					return updated, false, revokedPeers, sErr
 				}
 				nextServices = append(nextServices, mountedService{
@@ -1588,12 +1662,23 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 			if ss.action == actionReplace {
 				stopMountedService(ss.oldEntry)
 			}
-			for _, cb := range ss.newCodecBinds {
-				if sErr := bindAndStart(cb.pluginType, cb.id, cb.plugin); sErr != nil {
-					return updated, false, revokedPeers, sErr
+			var startedCodecs []contract.Plugin
+			stopStartedCodecs := func() {
+				for i := len(startedCodecs) - 1; i >= 0; i-- {
+					if st, ok := startedCodecs[i].(contract.Stopper); ok {
+						_ = st.Stop(opCtx)
+					}
 				}
 			}
+			for _, cb := range ss.newCodecBinds {
+				if sErr := bindAndStart(cb.pluginType, cb.id, cb.plugin); sErr != nil {
+					stopStartedCodecs()
+					return updated, false, revokedPeers, sErr
+				}
+				startedCodecs = append(startedCodecs, cb.plugin)
+			}
 			if sErr := bindAndStart(ss.serviceDP.Spec.Type, ss.pluginID, ss.newService); sErr != nil {
+				stopStartedCodecs()
 				return updated, false, revokedPeers, sErr
 			}
 			nextServices = append(nextServices, mountedService{
@@ -1669,7 +1754,7 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 	rt.hasDecoded = true
 	rt.mu.Unlock()
 
-	if rt.Conn != nil && (plan.connCfgChanged || plan.upstreamsChanged || plan.dialProfilesChanged) {
+	if rt.Conn != nil && (plan.connCfgChanged || plan.upstreamsChanged || plan.dialProfilesChanged || authReloaded) {
 		rt.Conn.UpdateConfig(newDN.Config.Connection, effUpstreams, effDialProfiles)
 	}
 
@@ -1764,8 +1849,14 @@ func (rt *NetworkRuntime) reconcileSessionsAfterAuthReload(ctx context.Context) 
 						rt.Control.SyncLocalServiceWithdraw(peerID, svcID)
 					}
 				}
+				remainingCands := make(map[string]bool)
+				for _, c := range rt.Candidates.RemoteCandidates(peerID) {
+					remainingCands[c.ID] = true
+				}
 				for _, candID := range peerCandIDs {
-					rt.Control.SyncLocalCandidateWithdraw(candID)
+					if !remainingCands[candID] {
+						rt.Control.SyncLocalCandidateWithdraw(candID)
+					}
 				}
 			}
 			continue

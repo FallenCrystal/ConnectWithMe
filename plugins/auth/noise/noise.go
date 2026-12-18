@@ -147,12 +147,13 @@ type Plugin struct {
 	localPub     [32]byte
 	localIdent   model.PeerIdentity
 	provisioned  bool
-	staticPeers  map[model.NodeID]peerRecord
-	trustedList  []peerRecord
-	authPeerList []peerRecord
-	rosterPeers  map[model.NodeID]peerRecord
-	rosterVer    map[model.NodeID]uint64
-	localRosterV uint64
+	staticPeers    map[model.NodeID]peerRecord
+	trustedList    []peerRecord
+	authPeerList   []peerRecord
+	rosterByAnchor map[model.NodeID]map[model.NodeID]peerRecord
+	rosterPeers    map[model.NodeID]peerRecord
+	rosterVer      map[model.NodeID]uint64
+	localRosterV   uint64
 
 	replay *replayGuard
 
@@ -170,12 +171,13 @@ var _ contract.Reloadable = (*Plugin)(nil)
 // New creates a new auth.noise plugin instance.
 func New() *Plugin {
 	return &Plugin{
-		cfg:         *defaultConfig(),
-		logger:      slog.Default(),
-		staticPeers: make(map[model.NodeID]peerRecord),
-		rosterPeers: make(map[model.NodeID]peerRecord),
-		rosterVer:   make(map[model.NodeID]uint64),
-		replay:      newReplayGuard(time.Now),
+		cfg:            *defaultConfig(),
+		logger:         slog.Default(),
+		staticPeers:    make(map[model.NodeID]peerRecord),
+		rosterByAnchor: make(map[model.NodeID]map[model.NodeID]peerRecord),
+		rosterPeers:    make(map[model.NodeID]peerRecord),
+		rosterVer:      make(map[model.NodeID]uint64),
+		replay:         newReplayGuard(time.Now),
 	}
 }
 
@@ -354,6 +356,9 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	p.staticPeers = st.staticMap
 	p.trustedList = st.trustedList
 	p.authPeerList = st.authList
+	p.rosterByAnchor = make(map[model.NodeID]map[model.NodeID]peerRecord)
+	p.rosterPeers = make(map[model.NodeID]peerRecord)
+	p.rosterVer = make(map[model.NodeID]uint64)
 	p.localRosterV++
 	p.provisioned = true
 	p.mu.Unlock()
@@ -402,8 +407,25 @@ func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
 	p.authPeerList = st.authList
 	p.provisioned = true
 	if !st.cfg.AcceptRoster {
+		p.rosterByAnchor = make(map[model.NodeID]map[model.NodeID]peerRecord)
 		p.rosterPeers = make(map[model.NodeID]peerRecord)
 		p.rosterVer = make(map[model.NodeID]uint64)
+	} else {
+		// Prune any roster entries and version tracking learned from anchors that were removed or disabled.
+		for anchorID := range p.rosterByAnchor {
+			rec, ok := p.staticPeers[anchorID]
+			if !ok || rec.disabled || !rec.identity.Grants.IsAnchor {
+				delete(p.rosterByAnchor, anchorID)
+				delete(p.rosterVer, anchorID)
+			}
+		}
+		for anchorID := range p.rosterVer {
+			rec, ok := p.staticPeers[anchorID]
+			if !ok || rec.disabled || !rec.identity.Grants.IsAnchor {
+				delete(p.rosterVer, anchorID)
+			}
+		}
+		p.rebuildRosterPeersLocked()
 	}
 	rosterChanged := !enabledRosterEqual(oldAuthList, st.authList)
 	if rosterChanged {
@@ -1295,7 +1317,11 @@ func (p *Plugin) handleRosterSignal(_ context.Context, msg contract.SignalMessag
 			pubKey: pub,
 		}
 	}
-	p.rosterPeers = nextRoster
+	if p.rosterByAnchor == nil {
+		p.rosterByAnchor = make(map[model.NodeID]map[model.NodeID]peerRecord)
+	}
+	p.rosterByAnchor[msg.From] = nextRoster
+	p.rebuildRosterPeersLocked()
 	p.mu.Unlock()
 
 	if logger != nil {
@@ -1304,6 +1330,25 @@ func (p *Plugin) handleRosterSignal(_ context.Context, msg contract.SignalMessag
 			"roster_version", rm.Version,
 			"entries", len(nextRoster))
 	}
+}
+
+func (p *Plugin) rebuildRosterPeersLocked() {
+	merged := make(map[model.NodeID]peerRecord)
+	for _, anchor := range p.trustedList {
+		if anchor.disabled {
+			continue
+		}
+		for nid, rec := range p.rosterByAnchor[anchor.identity.NodeID] {
+			if nid == p.localIdent.NodeID {
+				continue
+			}
+			if _, isStatic := p.staticPeers[nid]; isStatic {
+				continue
+			}
+			merged[nid] = rec
+		}
+	}
+	p.rosterPeers = merged
 }
 
 // replayGuard maintains the 10s (HandshakeID, ephemPub) HS_RESP cache and

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sync"
 
 	"ConnectWithMe/core/contract"
@@ -107,6 +108,8 @@ func parseConfig(rawCfg any) (Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
+	cfg.AllowCIDRs = slices.Clone(cfg.AllowCIDRs)
+	cfg.DenyCIDRs = slices.Clone(cfg.DenyCIDRs)
 	return cfg, nil
 }
 

@@ -298,8 +298,12 @@ func (cm *ConnectionManager) UpdateConfig(cfg config.ConnectionConfig, upstreams
 		targetNode := u.TargetNode
 		old := oldByID[u.ID]
 		if targetNode == "" && old != nil && old.targetNode != "" {
-			// Preserve resolved targetNode for existing upstream so healthy sessions are not disrupted.
-			targetNode = old.targetNode
+			// Preserve resolved targetNode for existing upstream only while it remains authorized in Auth.
+			if cm.rt == nil || cm.rt.Auth == nil {
+				targetNode = old.targetNode
+			} else if _, authorized := cm.rt.Auth.LookupPeer(old.targetNode); authorized {
+				targetNode = old.targetNode
+			}
 		}
 		nextUpstreams = append(nextUpstreams, &upstreamEntry{
 			cfg:                     u,
@@ -317,9 +321,10 @@ func (cm *ConnectionManager) UpdateConfig(cfg config.ConnectionConfig, upstreams
 					oldCands[bc.ID] = bc
 				}
 			}
+			targetChanged := old != nil && old.targetNode != targetNode
 			for _, bc := range u.Bootstrap {
 				prev, existed := oldCands[bc.ID]
-				if !existed || !provisionedCandidateEqual(prev, bc) {
+				if targetChanged || !existed || !provisionedCandidateEqual(prev, bc) {
 					delete(ts.candCooldown, bc.ID)
 					delete(ts.triedOnSession, bc.ID)
 				}

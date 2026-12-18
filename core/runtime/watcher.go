@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"crypto/sha256"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -38,8 +39,8 @@ type ConfigWatcher struct {
 
 	running  bool
 	cancel   context.CancelFunc
+	doneCh   chan struct{}
 	updateCh chan struct{}
-	wg       sync.WaitGroup
 }
 
 // NewConfigWatcher constructs a pure-Go SHA-256 polling watcher with debounce.
@@ -110,7 +111,9 @@ func (w *ConfigWatcher) Start(ctx context.Context) {
 		ctx = context.Background()
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	w.cancel = cancel
+	w.doneCh = done
 	w.running = true
 	w.baseline = snapshotFiles(w.files)
 	filesCount := len(w.files)
@@ -126,8 +129,7 @@ func (w *ConfigWatcher) Start(ctx context.Context) {
 			"debounce_ms", debounce.Milliseconds())
 	}
 
-	w.wg.Add(1)
-	go w.loop(runCtx)
+	go w.loop(runCtx, done)
 }
 
 // Stop stops background polling idempotently and waits for the goroutine to exit.
@@ -139,21 +141,25 @@ func (w *ConfigWatcher) Stop() {
 	}
 	w.running = false
 	cancel := w.cancel
+	done := w.doneCh
 	w.cancel = nil
+	w.doneCh = nil
 	logger := w.logger
 	w.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	w.wg.Wait()
+	if done != nil {
+		<-done
+	}
 	if logger != nil {
 		logger.Info("config watcher stopped")
 	}
 }
 
-func (w *ConfigWatcher) loop(ctx context.Context) {
-	defer w.wg.Done()
+func (w *ConfigWatcher) loop(ctx context.Context, done chan struct{}) {
+	defer close(done)
 
 	w.mu.Lock()
 	curInterval := w.interval
@@ -302,20 +308,35 @@ func snapshotFiles(files []string) map[string]fileFingerprint {
 	snap := make(map[string]fileFingerprint, len(files))
 	for _, f := range files {
 		info, err := os.Stat(f)
-		if err != nil || info.IsDir() {
+		if err != nil || !info.Mode().IsRegular() {
 			snap[f] = fileFingerprint{exists: false}
 			continue
 		}
-		data, err := os.ReadFile(f)
+		file, err := os.Open(f)
 		if err != nil {
 			snap[f] = fileFingerprint{exists: false}
 			continue
 		}
+		fInfo, statErr := file.Stat()
+		if statErr != nil || !fInfo.Mode().IsRegular() {
+			_ = file.Close()
+			snap[f] = fileFingerprint{exists: false}
+			continue
+		}
+		h := sha256.New()
+		n, copyErr := io.Copy(h, file)
+		_ = file.Close()
+		if copyErr != nil {
+			snap[f] = fileFingerprint{exists: false}
+			continue
+		}
+		var sum [32]byte
+		copy(sum[:], h.Sum(nil))
 		snap[f] = fileFingerprint{
 			exists: true,
-			size:   int64(len(data)),
-			mtime:  info.ModTime().UnixNano(),
-			sha256: sha256.Sum256(data),
+			size:   n,
+			mtime:  fInfo.ModTime().UnixNano(),
+			sha256: sum,
 		}
 	}
 	return snap

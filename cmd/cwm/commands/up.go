@@ -210,6 +210,9 @@ func newUpCmd(opts *rootOptions) *cobra.Command {
 			runCtx, cancelRun := context.WithCancel(context.Background())
 			defer cancelRun()
 
+			reloadWorkerCtx, cancelReloadWorker := context.WithCancel(runCtx)
+			defer cancelReloadWorker()
+
 			reloadTriggerCh := make(chan string, 1)
 			reloader := &liveReloader{
 				loadOpts:            loadOpts,
@@ -218,6 +221,7 @@ func newUpCmd(opts *rootOptions) *cobra.Command {
 				fileLevelVar:        fileLevelVar,
 				logger:              logger,
 				runCtx:              runCtx,
+				cancelWorker:        cancelReloadWorker,
 				triggerCh:           reloadTriggerCh,
 				shutdownTimeout:     effectiveShutdownTimeout(loadRes),
 			}
@@ -299,10 +303,10 @@ func newUpCmd(opts *rootOptions) *cobra.Command {
 				defer reloadWorkerWG.Done()
 				for {
 					select {
-					case <-runCtx.Done():
+					case <-reloadWorkerCtx.Done():
 						return
 					case reason := <-reloadTriggerCh:
-						reloadCtx, cancelReload := context.WithTimeout(runCtx, 15*time.Second)
+						reloadCtx, cancelReload := context.WithTimeout(reloadWorkerCtx, 15*time.Second)
 						_, _ = reloader.Reload(reloadCtx, reason)
 						cancelReload()
 					}
@@ -464,6 +468,7 @@ func extractNetworkPublicKey(eng *runtime.EngineRuntime, netID model.NetworkID) 
 type liveReloader struct {
 	loadOpts            config.LoadOptions
 	eng                 *runtime.EngineRuntime
+	reloadEngineFn      func(ctx context.Context, newLoad *config.LoadResult, reason string) (contract.ConfigReloadedEvent, error)
 	cliLogLevelOverride bool
 	consoleLevelVar     *slog.LevelVar
 	fileLevelVar        *slog.LevelVar
@@ -474,6 +479,7 @@ type liveReloader struct {
 	execMu          sync.Mutex
 	mu              sync.Mutex
 	shuttingDown    bool
+	cancelWorker    context.CancelFunc
 	watcher         *runtime.ConfigWatcher
 	shutdownTimeout time.Duration
 }
@@ -563,9 +569,14 @@ func (r *liveReloader) reconcileWatcher(loadRes *config.LoadResult) {
 func (r *liveReloader) BeginShutdown() {
 	r.mu.Lock()
 	r.shuttingDown = true
+	cancelW := r.cancelWorker
+	r.cancelWorker = nil
 	w := r.watcher
 	r.watcher = nil
 	r.mu.Unlock()
+	if cancelW != nil {
+		cancelW()
+	}
 	if w != nil {
 		w.Stop()
 	}
@@ -611,9 +622,17 @@ func (r *liveReloader) Reload(ctx context.Context, reason string) (contract.Conf
 		return contract.ConfigReloadedEvent{}, adminipc.ErrReloadConflict
 	}
 
-	summary, err := r.eng.Reload(ctx, newLoad, reason)
-	if err != nil {
-		return contract.ConfigReloadedEvent{}, err
+	var (
+		summary contract.ConfigReloadedEvent
+		relErr  error
+	)
+	if r.reloadEngineFn != nil {
+		summary, relErr = r.reloadEngineFn(ctx, newLoad, reason)
+	} else {
+		summary, relErr = r.eng.Reload(ctx, newLoad, reason)
+	}
+	if relErr != nil {
+		return contract.ConfigReloadedEvent{}, relErr
 	}
 
 	r.mu.Lock()

@@ -1293,3 +1293,315 @@ func firstInboundAddr(t *testing.T, rt *runtime.NetworkRuntime) string {
 	}
 	return ap.Addr().String()
 }
+
+// ============================================================================
+// 6. Regression tests for audit findings (#43)
+// ============================================================================
+
+func TestPhase6_ConfigWatcher_ConcurrentStartStopRace(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "cfg.jsonc")
+	if err := os.WriteFile(f, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	w := runtime.NewConfigWatcher([]string{f}, 15*time.Millisecond, 20*time.Millisecond, nil, func() {})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if (id+j)%3 == 0 {
+					w.Start(context.Background())
+				} else if (id+j)%3 == 1 {
+					w.Stop()
+				} else {
+					w.Update([]string{f}, 15*time.Millisecond, 20*time.Millisecond)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	w.Stop()
+}
+
+func TestPhase6_AutoResolvedUpstreamSwitchesAnchorOnReload(t *testing.T) {
+	dir := t.TempDir()
+	_, pubH1, idH1 := writeKeyForTest(t, filepath.Join(dir, "h1.cwmkey"), "Host1")
+	_, pubH2, idH2 := writeKeyForTest(t, filepath.Join(dir, "h2.cwmkey"), "Host2")
+	_, pubCli, _ := writeKeyForTest(t, filepath.Join(dir, "cli.cwmkey"), "Client")
+
+	startHost := func(name, keyFile string) (*runtime.EngineRuntime, string) {
+		pPath := filepath.Join(dir, name+".jsonc")
+		cfgStr := fmt.Sprintf(`{
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+  "networks": [
+    {
+      "id": "main",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": %q,
+          "authorized_peers": [{ "name": "Client", "public_key": %q }]
+        }
+      },
+      "inbounds": [
+        {
+          "id": "tcp_in",
+          "transport": { "type": "transport.tcp", "config": { "listen": "127.0.0.1:0" } }
+        }
+      ]
+    }
+  ]
+}`, keyFile, noiseauth.EncodeKey(pubCli))
+		if err := os.WriteFile(pPath, []byte(cfgStr), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		eng, err := runtime.NewEngine(loadConfigForTest(t, nil, pPath), registry.Default())
+		if err != nil {
+			t.Fatalf("%s NewEngine: %v", name, err)
+		}
+		if err := eng.Start(context.Background()); err != nil {
+			t.Fatalf("%s Start: %v", name, err)
+		}
+		t.Cleanup(func() { _ = eng.Stop(context.Background()) })
+		return eng, firstInboundAddr(t, eng.Networks["main"])
+	}
+
+	_, addrH1 := startHost("h1", "./h1.cwmkey")
+	_, addrH2 := startHost("h2", "./h2.cwmkey")
+
+	// Client uses auto-resolved upstream (target_node omitted) pointing to Host1 first.
+	cliProfile := filepath.Join(dir, "cli.jsonc")
+	writeCliProfile := func(hostName string, hostPub [32]byte, addr string) {
+		cfgStr := fmt.Sprintf(`{
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+  "networks": [
+    {
+      "id": "main",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": "./cli.cwmkey",
+          "trusted_hosts": [{ "name": %q, "public_key": %q }]
+        }
+      },
+      "connection": { "candidate_policy": { "deny_remote_cidrs": [] } },
+      "upstreams": [
+        {
+          "id": "primary_host",
+          "reconnect_backoff_min": "50ms",
+          "reconnect_backoff_max": "200ms",
+          "bootstrap_candidates": [
+            { "id": "b0", "handler_type": "transport.tcp", "spec": { "address": %q } }
+          ]
+        }
+      ]
+    }
+  ]
+}`, hostName, noiseauth.EncodeKey(hostPub), addr)
+		if err := os.WriteFile(cliProfile, []byte(cfgStr), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeCliProfile("Host1", pubH1, addrH1)
+	cliEng, err := runtime.NewEngine(loadConfigForTest(t, nil, cliProfile), registry.Default())
+	if err != nil {
+		t.Fatalf("cli NewEngine: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := cliEng.Start(ctx); err != nil {
+		t.Fatalf("cli Start: %v", err)
+	}
+	defer func() { _ = cliEng.Stop(context.Background()) }()
+	cliRT := cliEng.Networks["main"]
+
+	waitUntil(t, 5*time.Second, "client active session to Host1", func() bool {
+		for _, s := range cliRT.Host.Sessions() {
+			if s.Peer.NodeID == idH1 && s.State == contract.SessionActive {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Hot-reload Client to switch trusted_hosts from Host1 to Host2 (keeping same upstream ID "primary_host" with target_node="").
+	writeCliProfile("Host2", pubH2, addrH2)
+	sum, err := cliEng.Reload(ctx, loadConfigForTest(t, nil, cliProfile), "api")
+	if err != nil {
+		t.Fatalf("cli Reload to Host2: %v", err)
+	}
+	if !slices.Contains(sum.RevokedPeers, string(idH1)) {
+		t.Fatalf("expected Host1 %s in RevokedPeers, got %v", idH1, sum.RevokedPeers)
+	}
+
+	waitUntil(t, 5*time.Second, "client auto-resolves and connects to Host2", func() bool {
+		for _, s := range cliRT.Host.Sessions() {
+			if s.Peer.NodeID == idH2 && s.State == contract.SessionActive {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+type sockRefDiscConfig struct {
+	Socket string `json:"socket" jsonschema:"required,description=referenced packet socket id"`
+}
+
+func (c *sockRefDiscConfig) ReferencedSockets() []string {
+	if c == nil || c.Socket == "" {
+		return nil
+	}
+	return []string{c.Socket}
+}
+
+type sockRefDiscState struct {
+	mu           sync.Mutex
+	boundSockets []contract.SharedPacketSocket
+	stopCount    int
+}
+
+type sockRefDiscPlugin struct {
+	cfg   sockRefDiscConfig
+	host  contract.NetworkHost
+	state *sockRefDiscState
+	sub   contract.PacketSubscription
+}
+
+func (p *sockRefDiscPlugin) Type() string { return "discovery.test_sockref" }
+func (p *sockRefDiscPlugin) Provision(_ contract.ProvisionContext, raw any) error {
+	if v, ok := raw.(*sockRefDiscConfig); ok && v != nil {
+		p.cfg = *v
+	}
+	return nil
+}
+func (p *sockRefDiscPlugin) BindNetworkHost(h contract.NetworkHost) { p.host = h }
+func (p *sockRefDiscPlugin) Start(context.Context) error {
+	sock, ok := p.host.PacketSocket(p.cfg.Socket)
+	if !ok {
+		return fmt.Errorf("missing socket %q", p.cfg.Socket)
+	}
+	sub, err := sock.Subscribe("d0", 50, func([]byte, contract.PacketAddr) bool { return false })
+	if err != nil {
+		return err
+	}
+	p.sub = sub
+	p.state.mu.Lock()
+	p.state.boundSockets = append(p.state.boundSockets, sock)
+	p.state.mu.Unlock()
+	return nil
+}
+func (p *sockRefDiscPlugin) Stop(context.Context) error {
+	if p.sub != nil {
+		_ = p.sub.Close()
+		p.sub = nil
+	}
+	p.state.mu.Lock()
+	p.state.stopCount++
+	p.state.mu.Unlock()
+	return nil
+}
+
+func TestPhase6_PacketSocketRebuildRestartsReferencingDiscovery(t *testing.T) {
+	state := &sockRefDiscState{}
+	reg := registry.New()
+	for _, spec := range registry.Default().All() {
+		reg.Register(spec)
+	}
+	reg.Register(contract.PluginSpec{
+		Type:      "discovery.test_sockref",
+		Category:  contract.CategoryDiscovery,
+		NewConfig: func() any { return &sockRefDiscConfig{} },
+		NewPlugin: func() contract.Plugin { return &sockRefDiscPlugin{state: state} },
+	})
+
+	dir := t.TempDir()
+	writeKeyForTest(t, filepath.Join(dir, "node.cwmkey"), "socknode")
+
+	// Allocate two distinct ephemeral UDP ports to force a packet_socket bind change.
+	getFreeUDP := func() string {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := pc.LocalAddr().String()
+		_ = pc.Close()
+		return addr
+	}
+	bind1 := getFreeUDP()
+	bind2 := getFreeUDP()
+
+	profilePath := filepath.Join(dir, "sock.jsonc")
+	writeProfile := func(bind string) {
+		content := fmt.Sprintf(`{
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+  "networks": [
+    {
+      "id": "main",
+      "auth": { "type": "auth.noise", "config": { "key_file": "./node.cwmkey" } },
+      "packet_sockets": [
+        { "id": "udp0", "bind": %q }
+      ],
+      "discovery": [
+        { "id": "d0", "type": "discovery.test_sockref", "config": { "socket": "udp0" } }
+      ]
+    }
+  ]
+}`, bind)
+		if err := os.WriteFile(profilePath, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeProfile(bind1)
+	eng, err := runtime.NewEngine(loadConfigForTest(t, reg, profilePath), reg)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := eng.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = eng.Stop(context.Background()) }()
+
+	state.mu.Lock()
+	if len(state.boundSockets) != 1 {
+		state.mu.Unlock()
+		t.Fatalf("expected 1 bound socket initially, got %d", len(state.boundSockets))
+	}
+	sock1 := state.boundSockets[0]
+	state.mu.Unlock()
+
+	// Rebuild packet_socket udp0 with a different bind address (discovery config unchanged!).
+	writeProfile(bind2)
+	if _, err := eng.Reload(ctx, loadConfigForTest(t, reg, profilePath), "api"); err != nil {
+		t.Fatalf("Reload rebuilding packet_socket: %v", err)
+	}
+
+	state.mu.Lock()
+	boundCount := len(state.boundSockets)
+	stopCount := state.stopCount
+	var sock2 contract.SharedPacketSocket
+	if boundCount >= 2 {
+		sock2 = state.boundSockets[1]
+	}
+	state.mu.Unlock()
+
+	if stopCount != 1 || boundCount != 2 {
+		t.Fatalf("expected old discovery stopped (1) and replacement started (2), got stopCount=%d boundCount=%d", stopCount, boundCount)
+	}
+	if sock2 == sock1 {
+		t.Fatal("replacement discovery plugin must bind to the newly rebuilt SharedPacketSocket, not the old closed one")
+	}
+	if sock2.LocalEndpoint().Value != bind2 {
+		t.Fatalf("replacement discovery bound socket addr = %s, want %s", sock2.LocalEndpoint().Value, bind2)
+	}
+}

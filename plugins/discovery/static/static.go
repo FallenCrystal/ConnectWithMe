@@ -70,6 +70,15 @@ func parseConfig(rawCfg any) (Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
+	if cfg.Candidates != nil {
+		cloned := make([]StaticCandidate, len(cfg.Candidates))
+		for i, sc := range cfg.Candidates {
+			sc.Spec = slices.Clone(sc.Spec)
+			sc.Tags = slices.Clone(sc.Tags)
+			cloned[i] = sc
+		}
+		cfg.Candidates = cloned
+	}
 	return cfg, nil
 }
 
@@ -105,26 +114,23 @@ func (p *Plugin) BindNetworkHost(h contract.NetworkHost) {
 // Start publishes all configured static candidates for the local node.
 func (p *Plugin) Start(_ context.Context) error {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	if p.started {
-		p.mu.Unlock()
 		return nil
 	}
 	h := p.host
-	cfg := p.cfg
+	if h == nil {
+		return errors.New("discovery.static: NetworkHost is not bound")
+	}
 	instID := p.instanceID
 	if instID == "" {
 		instID = PluginType
 	}
 	logger := p.logger
-	if h == nil {
-		p.mu.Unlock()
-		return errors.New("discovery.static: NetworkHost is not bound")
-	}
-	p.started = true
-	p.mu.Unlock()
 
 	localNode := h.Local().NodeID
-	nextMap, nextOrder := buildCandidates(cfg, localNode, instID, time.Now())
+	nextMap, nextOrder := buildCandidates(p.cfg, localNode, instID, time.Now())
 
 	for _, id := range nextOrder {
 		cand := nextMap[id]
@@ -138,17 +144,8 @@ func (p *Plugin) Start(_ context.Context) error {
 		}
 	}
 
-	p.mu.Lock()
-	if p.started {
-		p.published = nextMap
-	} else {
-		p.mu.Unlock()
-		for _, id := range nextOrder {
-			h.WithdrawCandidate(id)
-		}
-		return nil
-	}
-	p.mu.Unlock()
+	p.started = true
+	p.published = nextMap
 
 	if logger != nil {
 		logger.Info("discovery.static published candidates", "count", len(nextOrder))
@@ -156,7 +153,7 @@ func (p *Plugin) Start(_ context.Context) error {
 	return nil
 }
 
-// Reload validates newCfg and incrementally withdraws removed candidates and publishes added/changed ones.
+// Reload validates newCfg and incrementally withdraws removed/changed candidates and publishes added/changed ones.
 func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
 	cfg, err := parseConfig(rawCfg)
 	if err != nil {
@@ -164,6 +161,8 @@ func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
 	}
 
 	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	if ctx.Logger != nil {
 		p.logger = ctx.Logger
 	}
@@ -172,7 +171,6 @@ func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
 	}
 	p.cfg = cfg
 	if !p.started || p.host == nil {
-		p.mu.Unlock()
 		return nil
 	}
 	h := p.host
@@ -202,8 +200,6 @@ func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
 			toPublish = append(toPublish, nextCand)
 		}
 	}
-	p.published = nextMap
-	p.mu.Unlock()
 
 	for _, id := range toWithdraw {
 		h.WithdrawCandidate(id)
@@ -221,6 +217,7 @@ func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
 				"scope", cand.Scope)
 		}
 	}
+	p.published = nextMap
 
 	if logger != nil {
 		logger.Info("discovery.static reloaded",
@@ -234,8 +231,9 @@ func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
 // Stop idempotently withdraws all candidates published by this plugin instance.
 func (p *Plugin) Stop(_ context.Context) error {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	if !p.started {
-		p.mu.Unlock()
 		return nil
 	}
 	p.started = false
@@ -243,10 +241,14 @@ func (p *Plugin) Stop(_ context.Context) error {
 	logger := p.logger
 	oldMap := p.published
 	p.published = nil
-	p.mu.Unlock()
 
 	if h != nil {
+		ids := make([]string, 0, len(oldMap))
 		for id := range oldMap {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
 			h.WithdrawCandidate(id)
 		}
 	}
@@ -261,6 +263,14 @@ func buildCandidates(cfg Config, localNode model.NodeID, instID string, now time
 	order := make([]string, 0, len(cfg.Candidates))
 	usedIDs := make(map[string]bool, len(cfg.Candidates))
 
+	// Pre-populate all explicit candidate IDs so auto-derived IDs for earlier entries
+	// can never collide with an explicit ID specified on a later entry.
+	for _, sc := range cfg.Candidates {
+		if sc.ID != "" {
+			usedIDs[sc.ID] = true
+		}
+	}
+
 	for i, sc := range cfg.Candidates {
 		scope := sc.Scope
 		if scope == "" {
@@ -270,11 +280,11 @@ func buildCandidates(cfg Config, localNode model.NodeID, instID string, now time
 		id := sc.ID
 		if id == "" {
 			id = deriveCandidateID(localNode, sc.HandlerType, specCopy)
-			if usedIDs[id] {
-				id = deriveCandidateID(localNode, fmt.Sprintf("%s#%d", sc.HandlerType, i), specCopy)
+			for attempt := 0; usedIDs[id]; attempt++ {
+				id = deriveCandidateID(localNode, fmt.Sprintf("%s#%d#%d", sc.HandlerType, i, attempt), specCopy)
 			}
+			usedIDs[id] = true
 		}
-		usedIDs[id] = true
 
 		cand := model.Candidate{
 			ID:           id,

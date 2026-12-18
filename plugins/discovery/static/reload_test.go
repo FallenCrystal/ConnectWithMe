@@ -182,3 +182,120 @@ func TestStaticDiscovery_IncrementalReloadAndAtomicReject(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 }
+
+func TestStaticDiscovery_ConcurrentStartReloadStopNoZombies(t *testing.T) {
+	p := static.New()
+	host := newCountingHost("n_race_static")
+	p.BindNetworkHost(host)
+
+	cfgA := &static.Config{
+		Candidates: []static.StaticCandidate{
+			{ID: "c1", HandlerType: "transport.tcp", Priority: 10, Spec: json.RawMessage(`{"address":"10.0.0.1:443"}`)},
+			{ID: "c2", HandlerType: "transport.tcp", Priority: 20, Spec: json.RawMessage(`{"address":"10.0.0.2:443"}`)},
+		},
+	}
+	cfgB := &static.Config{
+		Candidates: []static.StaticCandidate{
+			{ID: "c2", HandlerType: "transport.tcp", Priority: 25, Spec: json.RawMessage(`{"address":"10.0.0.22:443"}`)},
+			{ID: "c3", HandlerType: "transport.tcp", Priority: 30, Spec: json.RawMessage(`{"address":"10.0.0.3:443"}`)},
+		},
+	}
+	if err := p.Provision(contract.ProvisionContext{}, cfgA); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				switch (id + i) % 4 {
+				case 0:
+					_ = p.Start(context.Background())
+				case 1:
+					_ = p.Reload(contract.ProvisionContext{}, cfgA)
+				case 2:
+					_ = p.Reload(contract.ProvisionContext{}, cfgB)
+				case 3:
+					_ = p.Stop(context.Background())
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Final Stop must leave ZERO zombie candidates in the host!
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+	host.stubHost.mu.Lock()
+	remaining := len(host.stubHost.published)
+	host.stubHost.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("zombie candidates leaked after Stop: remaining=%d", remaining)
+	}
+}
+
+func TestStaticDiscovery_DerivedVsExplicitIDCollision(t *testing.T) {
+	// Step 1: Discover the auto-derived ID for candidate 0 (with empty ID).
+	spec0 := json.RawMessage(`{"address":"10.10.0.1:443"}`)
+	probeHost := newCountingHost("n_collision_node")
+	probe := static.New()
+	if err := probe.Provision(contract.ProvisionContext{}, &static.Config{
+		Candidates: []static.StaticCandidate{
+			{HandlerType: "transport.tcp", Priority: 10, Spec: spec0},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	probe.BindNetworkHost(probeHost)
+	if err := probe.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	probeHost.stubHost.mu.Lock()
+	var derivedID string
+	for id := range probeHost.stubHost.published {
+		derivedID = id
+	}
+	probeHost.stubHost.mu.Unlock()
+	if derivedID == "" {
+		t.Fatal("failed to capture auto-derived candidate ID")
+	}
+
+	// Step 2: Configure entry 0 with omitted ID (would hash to derivedID) AND entry 1 with explicit ID == derivedID.
+	host := newCountingHost("n_collision_node")
+	p := static.New()
+	cfg := &static.Config{
+		Candidates: []static.StaticCandidate{
+			{HandlerType: "transport.tcp", Priority: 10, Spec: spec0},
+			{ID: derivedID, HandlerType: "transport.tcp", Priority: 99, Spec: json.RawMessage(`{"address":"10.10.0.2:443"}`)},
+		},
+	}
+	if err := p.Provision(contract.ProvisionContext{}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Mutating caller slice after Provision must not affect plugin state.
+	cfg.Candidates[0].Priority = 777
+	p.BindNetworkHost(host)
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Stop(context.Background()) }()
+
+	host.stubHost.mu.Lock()
+	defer host.stubHost.mu.Unlock()
+	if len(host.stubHost.published) != 2 {
+		t.Fatalf("expected 2 distinct published candidates (no collision overwrite), got %d: %+v", len(host.stubHost.published), host.stubHost.published)
+	}
+	explicitCand, ok := host.stubHost.published[derivedID]
+	if !ok || explicitCand.Priority != 99 {
+		t.Fatalf("explicit candidate %q missing or overwritten: %+v", derivedID, explicitCand)
+	}
+	host.mu.Lock()
+	if host.publishCalls[derivedID] != 1 {
+		host.mu.Unlock()
+		t.Fatalf("explicit candidate %q published %d times, want 1", derivedID, host.publishCalls[derivedID])
+	}
+	host.mu.Unlock()
+}
