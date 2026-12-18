@@ -7,7 +7,7 @@ import (
 	"sync"
 
 	"ConnectWithMe/core/model"
-	"github.com/xtaci/kcp-go/v5"
+	"ConnectWithMe/plugins/mux/multipath/internal/kcp"
 )
 
 const kcpConv uint32 = 0x43575931

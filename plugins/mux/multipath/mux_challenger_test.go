@@ -18,7 +18,7 @@ import (
 	"ConnectWithMe/core/model"
 	"ConnectWithMe/core/schema"
 	"ConnectWithMe/plugins/mux/multipath"
-	"github.com/xtaci/kcp-go/v5"
+	"ConnectWithMe/plugins/mux/multipath/internal/kcp"
 )
 
 type trackingCarrier struct {
