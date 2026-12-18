@@ -35,6 +35,23 @@ type NetworkStatus struct {
 	Sessions       []SessionStatus           `json:"sessions"`
 	Catalog        []ServiceDescriptorStatus `json:"catalog"`
 	LocalEndpoints []LocalEndpointStatus     `json:"local_endpoints"`
+	PacketSockets  []PacketSocketStatus      `json:"packet_sockets,omitempty"`
+	ServiceStats   []ServiceStatsStatus      `json:"service_stats,omitempty"`
+}
+
+// PacketSocketStatus is the read-only JSON DTO matching runtime.PacketSocketSnapshot.
+type PacketSocketStatus struct {
+	ID               string             `json:"id"`
+	Local            model.EndpointDesc `json:"local"`
+	DroppedUnmatched uint64             `json:"dropped_unmatched"`
+	DroppedOverflow  uint64             `json:"dropped_overflow"`
+}
+
+// ServiceStatsStatus is the read-only JSON DTO matching runtime.ServiceStatsSnapshot.
+type ServiceStatsStatus struct {
+	PluginID   string            `json:"plugin_id"`
+	PluginType string            `json:"plugin_type"`
+	Stats      map[string]uint64 `json:"stats"`
 }
 
 // PeerGrantsStatus is the read-only JSON DTO matching model.PeerGrants.
@@ -78,6 +95,9 @@ type SessionStatus struct {
 	StreamPrimary   model.LinkID          `json:"stream_primary,omitempty"`
 	DatagramPrimary model.LinkID          `json:"datagram_primary,omitempty"`
 	Standby         []model.LinkID        `json:"standby,omitempty"`
+	ActiveChannels  int                   `json:"active_channels"`
+	Migrations      uint64                `json:"migrations"`
+	DatagramDrops   uint64                `json:"datagram_drops"`
 	Links           []LinkMetricsStatus   `json:"links"`
 }
 
@@ -94,6 +114,10 @@ type LinkMetricsStatus struct {
 	LossRate       float64            `json:"loss_rate"`
 	InFlightFrames int                `json:"in_flight_frames"`
 	Score          float64            `json:"score"`
+	TxBytes        uint64             `json:"tx_bytes"`
+	RxBytes        uint64             `json:"rx_bytes"`
+	TxFrames       uint64             `json:"tx_frames"`
+	RxFrames       uint64             `json:"rx_frames"`
 }
 
 // LinkMetaStatus is the read-only JSON DTO matching model.LinkMeta's MarshalJSON schema.

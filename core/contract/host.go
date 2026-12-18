@@ -85,6 +85,9 @@ type SessionInfo struct {
 	StreamPrimary   model.LinkID          `json:"stream_primary,omitempty"`
 	DatagramPrimary model.LinkID          `json:"datagram_primary,omitempty"`
 	Standby         []model.LinkID        `json:"standby,omitempty"`
+	ActiveChannels  int                   `json:"active_channels"`
+	Migrations      uint64                `json:"migrations"`
+	DatagramDrops   uint64                `json:"datagram_drops"`
 	Links           []LinkMetricsSnapshot `json:"links"`
 }
 

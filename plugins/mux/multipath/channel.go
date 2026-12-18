@@ -1094,14 +1094,17 @@ func (c *multipathChannel) currentAckSnapshot() (active bool, cum uint64, win ui
 func (c *multipathChannel) handleIncomingDatagram(hdr datagramHeader, frameBuf *model.Buffer, now time.Time) {
 	if !c.isUnreliable {
 		frameBuf.Release()
+		c.mux.datagramDrops.Add(1)
 		return
 	}
 	if hdr.FragTotal < 1 || hdr.FragTotal > maxDatagramFragments || hdr.FragIdx >= hdr.FragTotal {
 		frameBuf.Release()
+		c.mux.datagramDrops.Add(1)
 		return
 	}
 	if err := frameBuf.TrimHead(datagramHdrSize); err != nil {
 		frameBuf.Release()
+		c.mux.datagramDrops.Add(1)
 		return
 	}
 
@@ -1109,6 +1112,7 @@ func (c *multipathChannel) handleIncomingDatagram(hdr datagramHeader, frameBuf *
 	if c.recvClosed {
 		c.recvMu.Unlock()
 		frameBuf.Release()
+		c.mux.datagramDrops.Add(1)
 		return
 	}
 
@@ -1116,6 +1120,7 @@ func (c *multipathChannel) handleIncomingDatagram(hdr datagramHeader, frameBuf *
 		if frameBuf.Len() > maxDatagramPayloadBytes {
 			c.recvMu.Unlock()
 			frameBuf.Release()
+			c.mux.datagramDrops.Add(1)
 			return
 		}
 		c.pushDatagramLocked(frameBuf)
@@ -1139,6 +1144,7 @@ func (c *multipathChannel) handleIncomingDatagram(hdr datagramHeader, frameBuf *
 		c.deleteDatagramReasmLocked(hdr.DatagramID)
 		c.recvMu.Unlock()
 		frameBuf.Release()
+		c.mux.datagramDrops.Add(1)
 		return
 	}
 
@@ -1152,6 +1158,7 @@ func (c *multipathChannel) handleIncomingDatagram(hdr datagramHeader, frameBuf *
 		c.deleteDatagramReasmLocked(hdr.DatagramID)
 		c.recvMu.Unlock()
 		frameBuf.Release()
+		c.mux.datagramDrops.Add(1)
 		return
 	}
 
@@ -1179,6 +1186,7 @@ func (c *multipathChannel) pushDatagramLocked(buf *model.Buffer) {
 	if len(c.dgramQueue) >= maxDatagramRecvQueue {
 		c.dgramQueue[0].Release()
 		c.dgramQueue = c.dgramQueue[1:]
+		c.mux.datagramDrops.Add(1)
 		c.mux.logHotPathDrop(time.Now(), "datagram_recv_queue_overflow", 0, c.id)
 	}
 	c.dgramQueue = append(c.dgramQueue, buf)
@@ -1212,6 +1220,7 @@ func (c *multipathChannel) evictOldestDatagramReasmLocked() {
 	}
 	if !first {
 		c.deleteDatagramReasmLocked(oldestID)
+		c.mux.datagramDrops.Add(1)
 	}
 }
 
@@ -1228,6 +1237,7 @@ func (c *multipathChannel) sweepDatagramReasmLocked(now time.Time) {
 	for id, e := range c.reasm {
 		if now.Sub(e.createdAt) >= datagramReasmTimeout {
 			c.deleteDatagramReasmLocked(id)
+			c.mux.datagramDrops.Add(1)
 		}
 	}
 }

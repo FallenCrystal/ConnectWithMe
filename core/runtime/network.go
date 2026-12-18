@@ -405,6 +405,22 @@ func (rt *NetworkRuntime) Sessions() []contract.SessionInfo {
 			out = append(out, info)
 		}
 	}
+	slices.SortFunc(out, func(a, b contract.SessionInfo) int {
+		if a.Peer.NodeID != b.Peer.NodeID {
+			if a.Peer.NodeID < b.Peer.NodeID {
+				return -1
+			}
+			return 1
+		}
+		as, bs := a.SessionID.String(), b.SessionID.String()
+		if as < bs {
+			return -1
+		}
+		if as > bs {
+			return 1
+		}
+		return 0
+	})
 	return out
 }
 
@@ -1948,6 +1964,13 @@ func (rt *NetworkRuntime) Snapshot() NetworkSnapshot {
 			Endpoint: ep,
 		})
 	}
+	sockets := make([]*SharedPacketSocket, 0, len(rt.Sockets))
+	for _, sock := range rt.Sockets {
+		if sock != nil {
+			sockets = append(sockets, sock)
+		}
+	}
+	services := slices.Clone(rt.Services)
 	rt.mu.RUnlock()
 
 	slices.SortFunc(localEPs, func(a, b LocalEndpointInfo) int {
@@ -1966,6 +1989,78 @@ func (rt *NetworkRuntime) Snapshot() NetworkSnapshot {
 		return 0
 	})
 
+	var packetSockets []PacketSocketSnapshot
+	if len(sockets) > 0 {
+		packetSockets = make([]PacketSocketSnapshot, 0, len(sockets))
+		for _, sock := range sockets {
+			packetSockets = append(packetSockets, PacketSocketSnapshot{
+				ID:               sock.ID(),
+				Local:            sock.LocalEndpoint(),
+				DroppedUnmatched: sock.DroppedUnmatched(),
+				DroppedOverflow:  sock.DroppedOverflow(),
+			})
+		}
+		slices.SortFunc(packetSockets, func(a, b PacketSocketSnapshot) int {
+			if a.ID < b.ID {
+				return -1
+			}
+			if a.ID > b.ID {
+				return 1
+			}
+			return 0
+		})
+	}
+
+	var serviceStats []ServiceStatsSnapshot
+	for _, svc := range services {
+		if svc.service == nil {
+			continue
+		}
+		sp, ok := svc.service.(contract.PluginStatsProvider)
+		if !ok {
+			continue
+		}
+		rawStats := sp.StatsMap()
+		if len(rawStats) == 0 {
+			continue
+		}
+		cloned := make(map[string]uint64, len(rawStats))
+		for k, v := range rawStats {
+			if k != "" {
+				cloned[k] = v
+			}
+		}
+		if len(cloned) == 0 {
+			continue
+		}
+		pid := svc.pluginID
+		if pid == "" {
+			pid = svc.id
+		}
+		serviceStats = append(serviceStats, ServiceStatsSnapshot{
+			PluginID:   pid,
+			PluginType: svc.service.Type(),
+			Stats:      cloned,
+		})
+	}
+	if len(serviceStats) > 1 {
+		slices.SortFunc(serviceStats, func(a, b ServiceStatsSnapshot) int {
+			if a.PluginID != b.PluginID {
+				if a.PluginID < b.PluginID {
+					return -1
+				}
+				return 1
+			}
+			if a.PluginType < b.PluginType {
+				return -1
+			}
+			if a.PluginType > b.PluginType {
+				return 1
+			}
+			return 0
+		})
+	}
+
 	var local model.PeerIdentity
 	if rt.Auth != nil {
 		local = rt.Auth.LocalIdentity()
@@ -1977,6 +2072,8 @@ func (rt *NetworkRuntime) Snapshot() NetworkSnapshot {
 		Sessions:       rt.Sessions(),
 		Catalog:        rt.Catalog.Snapshot(),
 		LocalEndpoints: localEPs,
+		PacketSockets:  packetSockets,
+		ServiceStats:   serviceStats,
 	}
 }
 

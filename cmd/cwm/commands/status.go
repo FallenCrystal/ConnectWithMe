@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -179,6 +180,34 @@ func renderStatusText(w io.Writer, inst adminipc.InstanceRecord, snap *adminipc.
 			}
 		}
 
+		if len(net.PacketSockets) > 0 {
+			fmt.Fprintln(w, "  PacketSockets:")
+			for _, ps := range net.PacketSockets {
+				localStr := ps.Local.String()
+				if localStr == "" {
+					localStr = "-"
+				}
+				fmt.Fprintf(w, "    - %s (%s) dropped_unmatched=%d dropped_overflow=%d\n",
+					ps.ID, localStr, ps.DroppedUnmatched, ps.DroppedOverflow)
+			}
+		}
+
+		if len(net.ServiceStats) > 0 {
+			fmt.Fprintln(w, "  ServiceStats:")
+			for _, ss := range net.ServiceStats {
+				keys := make([]string, 0, len(ss.Stats))
+				for k := range ss.Stats {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				parts := make([]string, 0, len(keys))
+				for _, k := range keys {
+					parts = append(parts, fmt.Sprintf("%s=%d", k, ss.Stats[k]))
+				}
+				fmt.Fprintf(w, "    - %s (%s): %s\n", ss.PluginID, ss.PluginType, strings.Join(parts, " "))
+			}
+		}
+
 		if len(net.Catalog) > 0 {
 			fmt.Fprintln(w, "  Catalog:")
 			for _, svc := range net.Catalog {
@@ -201,6 +230,8 @@ func renderStatusText(w io.Writer, inst adminipc.InstanceRecord, snap *adminipc.
 				peerLabel, sess.SessionID.String(), formatSessionState(sess.State))
 			fmt.Fprintf(w, "      Paths: StreamPrimary=%s  DatagramPrimary=%s  Standby=%s\n",
 				formatLinkID(sess.StreamPrimary), formatLinkID(sess.DatagramPrimary), formatLinkIDSlice(sess.Standby))
+			fmt.Fprintf(w, "      Stats: ActiveChannels=%d  Migrations=%d  DatagramDrops=%d\n",
+				sess.ActiveChannels, sess.Migrations, sess.DatagramDrops)
 			for _, link := range sess.Links {
 				transport := ""
 				effRemote := ""
@@ -217,10 +248,12 @@ func renderStatusText(w io.Writer, inst adminipc.InstanceRecord, snap *adminipc.
 				if effRemote == "" {
 					effRemote = "-"
 				}
-				fmt.Fprintf(w, "        - Link #%d [%s] transport=%s remote=%s srtt=%s jitter=%s loss=%.2f%% score=%.1f\n",
+				fmt.Fprintf(w, "        - Link #%d [%s] transport=%s remote=%s srtt=%s jitter=%s loss=%.2f%% score=%.1f tx=%s (%d frames) rx=%s (%d frames)\n",
 					link.LinkID, formatLinkState(link.State), transport, effRemote,
 					link.SmoothedRTT.Round(time.Millisecond), link.RTTJitter.Round(time.Millisecond),
-					link.LossRate*100, link.Score)
+					link.LossRate*100, link.Score,
+					formatHumanBytes(link.TxBytes), link.TxFrames,
+					formatHumanBytes(link.RxBytes), link.RxFrames)
 			}
 		}
 	}
@@ -250,4 +283,25 @@ func formatLinkIDSlice(ids []model.LinkID) string {
 		parts[i] = fmt.Sprintf("#%d", id)
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func formatHumanBytes(b uint64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+		tib = 1024 * gib
+	)
+	switch {
+	case b >= tib:
+		return fmt.Sprintf("%.1f TiB", float64(b)/float64(tib))
+	case b >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(mib))
+	case b >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
 }

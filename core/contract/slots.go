@@ -171,6 +171,29 @@ type LinkMetricsSnapshot struct {
 	LossRate       float64         `json:"loss_rate"`
 	InFlightFrames int             `json:"in_flight_frames"`
 	Score          float64         `json:"score"`
+	TxBytes        uint64          `json:"tx_bytes"`
+	RxBytes        uint64          `json:"rx_bytes"`
+	TxFrames       uint64          `json:"tx_frames"`
+	RxFrames       uint64          `json:"rx_frames"`
+}
+
+// SessionMetricsSnapshot reports session-level mux telemetry counters.
+type SessionMetricsSnapshot struct {
+	Migrations    uint64 `json:"migrations"`
+	DatagramDrops uint64 `json:"datagram_drops"`
+}
+
+// SessionMetricsProvider is optionally implemented by SessionMuxPlugin implementations
+// to expose session-level migration and datagram drop counters without hardcoding
+// concrete mux types in core.
+type SessionMetricsProvider interface {
+	SessionMetrics() SessionMetricsSnapshot
+}
+
+// PluginStatsProvider is optionally implemented by plugins (e.g. service plugins)
+// to expose numeric telemetry counters/gauges without core hardcoding concrete plugin types.
+type PluginStatsProvider interface {
+	StatsMap() map[string]uint64
 }
 
 type PathDecision struct {

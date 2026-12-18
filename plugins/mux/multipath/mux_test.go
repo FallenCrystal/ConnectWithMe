@@ -1557,4 +1557,407 @@ func TestConcurrentMultiFragmentSendEnvelope(t *testing.T) {
 	wg.Wait()
 }
 
+func TestTelemetry_BytesFramesActiveChannelsMigrationsAndDatagramDrops(t *testing.T) {
+	cfg := multipath.NewConfig()
+	cfg.ProbeWarmupInterval = schema.Duration(30 * time.Millisecond)
+	cfg.ProbeInterval = schema.Duration(200 * time.Millisecond)
+	cfg.LinkSuspectTimeout = schema.Duration(120 * time.Millisecond)
+	cfg.LinkDeadTimeout = schema.Duration(2 * time.Second)
+	cfg.DatagramQueueLimit = 2
+
+	polA := &testPathPolicy{minSamples: 1}
+	polB := &testPathPolicy{minSamples: 1}
+	muxA, muxB, _, _, _, acceptB, _, _, _, _, _, _ := newTestMuxPair(t, cfg, cfg, polA, polB)
+
+	// Compile-time check for optional telemetry interfaces.
+	var _ contract.ActiveChannelCounter = muxA
+	var _ contract.SessionMetricsProvider = muxA
+
+	// Initially: 0 active business channels, 0 migrations, 0 datagram drops.
+	if got := muxA.ActiveChannelCount(); got != 0 {
+		t.Fatalf("initial ActiveChannelCount = %d, want 0", got)
+	}
+	if sm := muxA.SessionMetrics(); sm.Migrations != 0 || sm.DatagramDrops != 0 {
+		t.Fatalf("initial SessionMetrics = %+v, want zeros", sm)
+	}
+
+	// SendExtDatagram with no link must increment DatagramDrops.
+	extBuf := model.AcquireBuffer(8)
+	copy(extBuf.Bytes(), []byte("no-link!"))
+	if err := muxA.SendExtDatagram(0x0101, extBuf); err != nil {
+		t.Fatalf("SendExtDatagram no-link err = %v, want nil", err)
+	}
+	if got := muxA.SessionMetrics().DatagramDrops; got != 1 {
+		t.Fatalf("DatagramDrops after no-link SendExtDatagram = %d, want 1", got)
+	}
+
+	// Attach reliable Link 1 (TCP-like) and unreliable Link 2 (UDP-like).
+	epTCP := model.EndpointDesc{Kind: model.EndpointKindIP, Value: "127.0.0.1:17101", Transport: "tcp"}
+	capsTCP := model.LinkCapabilities{NativeReliability: model.ReliabilityOrderedStream, MaxFrameBytes: 65535, CostWeight: 100}
+	c1A, c1B := newChanCarrierPair(65535)
+	if err := muxA.AddLink(contract.MuxLinkHandle{ID: 1, Meta: model.NewLinkMeta(model.DirectionOutbound, "tcp-1", epTCP, epTCP, capsTCP), Carrier: c1A}); err != nil {
+		t.Fatalf("AddLink 1 A: %v", err)
+	}
+	if err := muxB.AddLink(contract.MuxLinkHandle{ID: 1, Meta: model.NewLinkMeta(model.DirectionInbound, "tcp-1", epTCP, epTCP, capsTCP), Carrier: c1B}); err != nil {
+		t.Fatalf("AddLink 1 B: %v", err)
+	}
+	polA.setForced(1, 1, nil)
+	polB.setForced(1, 1, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Open a reliable stream channel and an unreliable datagram channel.
+	streamA, err := muxA.OpenChannel(ctx, contract.ChannelOpenSpec{
+		TargetNode:   "n_peerb0000000000000000000",
+		ServiceID:    "svc.metrics.stream",
+		Delivery:     model.DeliveryReliableOrdered,
+		PayloadProto: model.ProtoRawBytes,
+	})
+	if err != nil {
+		t.Fatalf("OpenChannel stream: %v", err)
+	}
+	streamB := <-acceptB
+
+	dgramA, err := muxA.OpenChannel(ctx, contract.ChannelOpenSpec{
+		TargetNode:   "n_peerb0000000000000000000",
+		ServiceID:    "svc.metrics.dgram",
+		Delivery:     model.DeliveryUnreliableMessage,
+		PayloadProto: model.ProtoRawDatagram,
+	})
+	if err != nil {
+		t.Fatalf("OpenChannel dgram: %v", err)
+	}
+	dgramB := <-acceptB
+
+	if got := muxA.ActiveChannelCount(); got != 2 {
+		t.Fatalf("muxA ActiveChannelCount = %d, want 2", got)
+	}
+	if got := muxB.ActiveChannelCount(); got != 2 {
+		t.Fatalf("muxB ActiveChannelCount = %d, want 2", got)
+	}
+
+	// Send stream payload and read on B; verify link tx/rx byte & frame counters.
+	payload := bytes.Repeat([]byte("M"), 4096)
+	sA, err := streamA.AsStream()
+	if err != nil {
+		t.Fatalf("AsStream A: %v", err)
+	}
+	sB, err := streamB.AsStream()
+	if err != nil {
+		t.Fatalf("AsStream B: %v", err)
+	}
+	if _, err := sA.Write(payload); err != nil {
+		t.Fatalf("Write streamA: %v", err)
+	}
+	recvBuf := make([]byte, len(payload))
+	if _, err := io.ReadFull(sB, recvBuf); err != nil {
+		t.Fatalf("ReadFull streamB: %v", err)
+	}
+	if !bytes.Equal(recvBuf, payload) {
+		t.Fatal("stream payload mismatch")
+	}
+
+	snapsA := muxA.SnapshotLinks()
+	snapsB := muxB.SnapshotLinks()
+	if len(snapsA) != 1 || len(snapsB) != 1 {
+		t.Fatalf("unexpected link counts: A=%d B=%d", len(snapsA), len(snapsB))
+	}
+	if snapsA[0].TxBytes < uint64(len(payload)) || snapsA[0].TxFrames == 0 {
+		t.Fatalf("expected Link 1 A TxBytes >= %d & TxFrames > 0, got %+v", len(payload), snapsA[0])
+	}
+	if snapsB[0].RxBytes < uint64(len(payload)) || snapsB[0].RxFrames == 0 {
+		t.Fatalf("expected Link 1 B RxBytes >= %d & RxFrames > 0, got %+v", len(payload), snapsB[0])
+	}
+	if snapsA[0].RxBytes == 0 || snapsA[0].RxFrames == 0 {
+		t.Fatalf("expected Link 1 A RxBytes/RxFrames > 0 (probes/acks), got %+v", snapsA[0])
+	}
+
+	// Oversized datagram (> 4096 bytes) increments DatagramDrops.
+	dropsBefore := muxA.SessionMetrics().DatagramDrops
+	oversized := model.AcquireBuffer(5000)
+	if err := dgramA.SendEnvelope(ctx, contract.Envelope{Payload: oversized}); !errors.Is(err, contract.ErrFrameTooLarge) {
+		t.Fatalf("oversized datagram err = %v, want ErrFrameTooLarge", err)
+	}
+	if got := muxA.SessionMetrics().DatagramDrops; got != dropsBefore+1 {
+		t.Fatalf("DatagramDrops after oversized = %d, want %d", got, dropsBefore+1)
+	}
+
+	// Oversized SendExtDatagram (> maxFrame) increments DatagramDrops.
+	dropsBefore = muxA.SessionMetrics().DatagramDrops
+	hugeExt := model.AcquireBuffer(70000)
+	if err := muxA.SendExtDatagram(0x0102, hugeExt); !errors.Is(err, contract.ErrFrameTooLarge) {
+		t.Fatalf("oversized SendExtDatagram err = %v, want ErrFrameTooLarge", err)
+	}
+	if got := muxA.SessionMetrics().DatagramDrops; got != dropsBefore+1 {
+		t.Fatalf("DatagramDrops after oversized ext = %d, want %d", got, dropsBefore+1)
+	}
+
+	// Reassembly timeout drop on B: inject fragment 0/2 directly into c1B (from A->B) and wait > 250ms.
+	bDropsBefore := muxB.SessionMetrics().DatagramDrops
+	frag0 := model.AcquireBuffer(10 + 32)
+	fb := frag0.Bytes()
+	fb[0] = (1 << 4) | 0x5 // Version 1, frameTypeDatagram (0x5)
+	fb[1] = 0
+	binary.BigEndian.PutUint32(fb[2:6], uint32(dgramB.ID()))
+	binary.BigEndian.PutUint16(fb[6:8], 42) // DatagramID = 42
+	fb[8] = 0                               // FragIdx = 0
+	fb[9] = 2                               // FragTotal = 2 (frag 1 never arrives)
+	if err := c1A.SendFrame(ctx, frag0); err != nil {
+		t.Fatalf("inject partial datagram frag0: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if muxB.SessionMetrics().DatagramDrops > bDropsBefore {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := muxB.SessionMetrics().DatagramDrops; got <= bDropsBefore {
+		t.Fatalf("expected muxB DatagramDrops > %d after reassembly timeout, got %d", bDropsBefore, got)
+	}
+
+	// Reassembly table eviction drop on B: inject 65 distinct incomplete 2-frag datagrams rapidly.
+	bDropsBefore = muxB.SessionMetrics().DatagramDrops
+	for id := uint16(100); id < 166; id++ {
+		f := model.AcquireBuffer(10 + 8)
+		b := f.Bytes()
+		b[0] = (1 << 4) | 0x5
+		b[1] = 0
+		binary.BigEndian.PutUint32(b[2:6], uint32(dgramB.ID()))
+		binary.BigEndian.PutUint16(b[6:8], id)
+		b[8] = 0
+		b[9] = 2
+		if err := c1A.SendFrame(ctx, f); err != nil {
+			t.Fatalf("inject eviction frag %d: %v", id, err)
+		}
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if muxB.SessionMetrics().DatagramDrops >= bDropsBefore+2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := muxB.SessionMetrics().DatagramDrops; got < bDropsBefore+2 {
+		t.Fatalf("expected muxB DatagramDrops >= %d after reasm eviction, got %d", bDropsBefore+2, got)
+	}
+
+	// Queue-limit drop on outbound link: block c1A by replacing primary with a slow/blocked reliable link.
+	// Attach unreliable Link 2 (UDP-like) so we can ALSO test failover migration AND KCP txBytes/rxBytes!
+	epUDP := model.EndpointDesc{Kind: model.EndpointKindIP, Value: "127.0.0.1:17102", Transport: "udp"}
+	capsUDP := model.LinkCapabilities{NativeReliability: model.ReliabilityUnreliablePacket, MaxFrameBytes: 1202, CostWeight: 100}
+	c2A, c2B := newChanCarrierPair(1202)
+	if err := muxA.AddLink(contract.MuxLinkHandle{ID: 2, Meta: model.NewLinkMeta(model.DirectionOutbound, "udp-2", epUDP, epUDP, capsUDP), Carrier: c2A}); err != nil {
+		t.Fatalf("AddLink 2 A: %v", err)
+	}
+	if err := muxB.AddLink(contract.MuxLinkHandle{ID: 2, Meta: model.NewLinkMeta(model.DirectionInbound, "udp-2", epUDP, epUDP, capsUDP), Carrier: c2B}); err != nil {
+		t.Fatalf("AddLink 2 B: %v", err)
+	}
+	// Wait for Link 2 to warm up and become Active.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var l2Active bool
+		for _, s := range muxA.SnapshotLinks() {
+			if s.LinkID == 2 && s.State == contract.LinkActive {
+				l2Active = true
+			}
+		}
+		if l2Active {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Blackhole Link 1, write data onto StreamPrimary (still Link 1), then let Link 1 go Suspect -> failover to Link 2!
+	c1A.blackhole.Store(true)
+	c1B.blackhole.Store(true)
+	polA.setForced(0, 0, nil)
+	polB.setForced(0, 0, nil)
+
+	migPayload := bytes.Repeat([]byte("F"), 32*1024)
+	if _, err := sA.Write(migPayload); err != nil {
+		t.Fatalf("Write during failover: %v", err)
+	}
+	migRecv := make([]byte, len(migPayload))
+	if _, err := io.ReadFull(sB, migRecv); err != nil {
+		t.Fatalf("ReadFull migrated payload: %v", err)
+	}
+	if !bytes.Equal(migRecv, migPayload) {
+		t.Fatal("migrated payload mismatch")
+	}
+	if got := muxA.SessionMetrics().Migrations; got == 0 {
+		t.Fatalf("expected muxA Migrations > 0 after Link 1 blackhole failover, got %d", got)
+	}
+
+	// Verify unreliable Link 2 also tracked TxBytes/RxBytes/TxFrames/RxFrames.
+	var l2SnapA, l2SnapB contract.LinkMetricsSnapshot
+	for _, s := range muxA.SnapshotLinks() {
+		if s.LinkID == 2 {
+			l2SnapA = s
+		}
+	}
+	for _, s := range muxB.SnapshotLinks() {
+		if s.LinkID == 2 {
+			l2SnapB = s
+		}
+	}
+	if l2SnapA.TxBytes < uint64(len(migPayload)) || l2SnapA.TxFrames == 0 {
+		t.Fatalf("expected Link 2 A KCP TxBytes >= %d & TxFrames > 0, got %+v", len(migPayload), l2SnapA)
+	}
+	if l2SnapB.RxBytes < uint64(len(migPayload)) || l2SnapB.RxFrames == 0 {
+		t.Fatalf("expected Link 2 B KCP RxBytes >= %d & RxFrames > 0, got %+v", len(migPayload), l2SnapB)
+	}
+
+	// Close channels and verify ActiveChannelCount returns to 0.
+	_ = dgramA.Close()
+	_ = streamA.Reset(1)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if muxA.ActiveChannelCount() == 0 && muxB.ActiveChannelCount() == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := muxA.ActiveChannelCount(); got != 0 {
+		t.Fatalf("muxA ActiveChannelCount after close = %d, want 0", got)
+	}
+	if got := muxB.ActiveChannelCount(); got != 0 {
+		t.Fatalf("muxB ActiveChannelCount after close = %d, want 0", got)
+	}
+
+	// Verify orphan recovery migration & no-link datagram channel drop:
+	// Open channels, remove all links (Orphaned), queue stream + datagram, then attach Link 3.
+	orphStreamA, err := muxA.OpenChannel(ctx, contract.ChannelOpenSpec{
+		TargetNode:   "n_peerb0000000000000000000",
+		ServiceID:    "svc.metrics.orphan.stream",
+		Delivery:     model.DeliveryReliableOrdered,
+		PayloadProto: model.ProtoRawBytes,
+	})
+	if err != nil {
+		t.Fatalf("OpenChannel orphan stream: %v", err)
+	}
+	orphStreamB := <-acceptB
+	orphDgramA, err := muxA.OpenChannel(ctx, contract.ChannelOpenSpec{
+		TargetNode:   "n_peerb0000000000000000000",
+		ServiceID:    "svc.metrics.orphan.dgram",
+		Delivery:     model.DeliveryUnreliableMessage,
+		PayloadProto: model.ProtoRawDatagram,
+	})
+	if err != nil {
+		t.Fatalf("OpenChannel orphan dgram: %v", err)
+	}
+	<-acceptB
+
+	muxA.RemoveLink(1, errors.New("orphan test"))
+	muxA.RemoveLink(2, errors.New("orphan test"))
+	muxB.RemoveLink(1, errors.New("orphan test"))
+	muxB.RemoveLink(2, errors.New("orphan test"))
+
+	// Datagram send while orphaned must increment DatagramDrops.
+	dropsBefore = muxA.SessionMetrics().DatagramDrops
+	orphDropBuf := model.AcquireBuffer(16)
+	copy(orphDropBuf.Bytes(), []byte("dropped-orphaned"))
+	if err := orphDgramA.SendEnvelope(ctx, contract.Envelope{Payload: orphDropBuf}); err != nil {
+		t.Fatalf("orphDgramA.SendEnvelope while orphaned err = %v", err)
+	}
+	if got := muxA.SessionMetrics().DatagramDrops; got != dropsBefore+1 {
+		t.Fatalf("DatagramDrops while orphaned = %d, want %d", got, dropsBefore+1)
+	}
+
+	// Stream write while orphaned queues frame; attaching Link 3 triggers orphan recovery migration.
+	migsBefore := muxA.SessionMetrics().Migrations
+	osA, _ := orphStreamA.AsStream()
+	osB, _ := orphStreamB.AsStream()
+	orphData := []byte("orphan-recovery-payload")
+	if _, err := osA.Write(orphData); err != nil {
+		t.Fatalf("Write while orphaned: %v", err)
+	}
+	c3A, c3B := newChanCarrierPair(65535)
+	if err := muxA.AddLink(contract.MuxLinkHandle{ID: 3, Meta: model.NewLinkMeta(model.DirectionOutbound, "tcp-3", epTCP, epTCP, capsTCP), Carrier: c3A}); err != nil {
+		t.Fatalf("AddLink 3 A: %v", err)
+	}
+	if err := muxB.AddLink(contract.MuxLinkHandle{ID: 3, Meta: model.NewLinkMeta(model.DirectionInbound, "tcp-3", epTCP, epTCP, capsTCP), Carrier: c3B}); err != nil {
+		t.Fatalf("AddLink 3 B: %v", err)
+	}
+	gotOrph := make([]byte, len(orphData))
+	if _, err := io.ReadFull(osB, gotOrph); err != nil {
+		t.Fatalf("ReadFull orphan recovery: %v", err)
+	}
+	if !bytes.Equal(gotOrph, orphData) {
+		t.Fatalf("orphan recovery payload mismatch: %q", string(gotOrph))
+	}
+	if got := muxA.SessionMetrics().Migrations; got <= migsBefore {
+		t.Fatalf("expected Migrations > %d after orphan recovery, got %d", migsBefore, got)
+	}
+	_ = orphDgramA.Close()
+	_ = orphStreamA.Reset(1)
+
+	// Also test outbound send-queue-limit drop with a blocking carrier.
+	blockCfg := multipath.NewConfig()
+	blockCfg.DatagramQueueLimit = 2
+	blockMux := multipath.New()
+	if err := blockMux.Provision(contract.ProvisionContext{}, blockCfg); err != nil {
+		t.Fatalf("Provision blockMux: %v", err)
+	}
+	defer func() { _ = blockMux.Close(nil) }()
+	if _, err := blockMux.BindSession(contract.SessionBinding{
+		IsInitiator: true,
+		Peer:        model.PeerIdentity{NodeID: "n_block0000000000000000000"},
+	}); err != nil {
+		t.Fatalf("BindSession blockMux: %v", err)
+	}
+	blockCarrier := &blockingSendCarrier{blockCh: make(chan struct{}), closedCh: make(chan struct{}), maxFrame: 1202}
+	if err := blockMux.AddLink(contract.MuxLinkHandle{
+		ID:      1,
+		Meta:    model.NewLinkMeta(model.DirectionOutbound, "udp-blk", epUDP, epUDP, capsUDP),
+		Carrier: blockCarrier,
+	}); err != nil {
+		t.Fatalf("AddLink blockMux: %v", err)
+	}
+	for i := 0; i < 12; i++ {
+		b := model.AcquireBuffer(32)
+		_ = blockMux.SendExtDatagram(0x0109, b)
+	}
+	if got := blockMux.SessionMetrics().DatagramDrops; got == 0 {
+		t.Fatalf("expected DatagramDrops > 0 on send queue limit overflow, got 0")
+	}
+	close(blockCarrier.blockCh)
+}
+
+type blockingSendCarrier struct {
+	blockCh   chan struct{}
+	closedCh  chan struct{}
+	closeOnce sync.Once
+	maxFrame  int
+}
+
+func (c *blockingSendCarrier) MaxFrameBytes() int          { return c.maxFrame }
+func (c *blockingSendCarrier) SetDeadline(time.Time) error { return nil }
+func (c *blockingSendCarrier) Close() error {
+	c.closeOnce.Do(func() { close(c.closedCh) })
+	return nil
+}
+func (c *blockingSendCarrier) SendFrame(ctx context.Context, frame *model.Buffer) error {
+	if frame != nil {
+		defer frame.Release()
+	}
+	select {
+	case <-c.blockCh:
+		return nil
+	case <-c.closedCh:
+		return contract.ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (c *blockingSendCarrier) RecvFrame(ctx context.Context) (*model.Buffer, error) {
+	select {
+	case <-c.closedCh:
+		return nil, contract.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 var _ = netip.AddrPort{}

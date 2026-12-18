@@ -39,6 +39,8 @@ type link struct {
 
 	txFrames atomic.Uint64
 	rxFrames atomic.Uint64
+	txBytes  atomic.Uint64
+	rxBytes  atomic.Uint64
 
 	stateMu          sync.Mutex
 	state            contract.LinkState
@@ -224,6 +226,13 @@ func (l *link) wakeWriter() {
 	}
 }
 
+func (l *link) recordRxFrame(n int) {
+	l.rxFrames.Add(1)
+	if n > 0 {
+		l.rxBytes.Add(uint64(n))
+	}
+}
+
 func (l *link) enqueueUrgent(buf *model.Buffer, preCounted bool) bool {
 	if buf == nil {
 		return false
@@ -237,6 +246,7 @@ func (l *link) enqueueUrgent(buf *model.Buffer, preCounted bool) bool {
 	if !preCounted {
 		l.txFrames.Add(1)
 	}
+	l.txBytes.Add(uint64(buf.Len()))
 	l.urgentQueue = append(l.urgentQueue, buf)
 	l.sendMu.Unlock()
 	l.wakeWriter()
@@ -257,6 +267,7 @@ func (l *link) enqueueARQSegments(frames []*model.Buffer) {
 	}
 	for _, f := range frames {
 		l.txFrames.Add(1)
+		l.txBytes.Add(uint64(f.Len()))
 		l.relQueue = append(l.relQueue, f)
 	}
 	l.sendMu.Unlock()
@@ -275,6 +286,7 @@ func (l *link) enqueueReliable(buf *model.Buffer) bool {
 			return false
 		}
 		l.txFrames.Add(1)
+		l.txBytes.Add(uint64(buf.Len()))
 		l.relQueue = append(l.relQueue, buf)
 		l.sendMu.Unlock()
 		l.wakeWriter()
@@ -302,6 +314,7 @@ func (l *link) enqueueDatagram(buf *model.Buffer) bool {
 	if l.writeClosed {
 		l.sendMu.Unlock()
 		buf.Release()
+		l.mux.datagramDrops.Add(1)
 		return false
 	}
 	queued := len(l.dgramQueue)
@@ -311,10 +324,12 @@ func (l *link) enqueueDatagram(buf *model.Buffer) bool {
 	if queued >= l.datagramQueueLimit {
 		l.sendMu.Unlock()
 		buf.Release()
+		l.mux.datagramDrops.Add(1)
 		l.mux.logHotPathDrop(time.Now(), "datagram_send_queue_full", l.id, 0)
 		return false
 	}
 	l.txFrames.Add(1)
+	l.txBytes.Add(uint64(buf.Len()))
 	l.dgramQueue = append(l.dgramQueue, buf)
 	l.sendMu.Unlock()
 	l.wakeWriter()
@@ -581,6 +596,10 @@ func (l *link) snapshot(inFlight int) contract.LinkMetricsSnapshot {
 		LossRate:       loss,
 		InFlightFrames: inFlight,
 		Score:          l.score,
+		TxBytes:        l.txBytes.Load(),
+		RxBytes:        l.rxBytes.Load(),
+		TxFrames:       l.txFrames.Load(),
+		RxFrames:       l.rxFrames.Load(),
 	}
 	l.stateMu.Unlock()
 	return snap

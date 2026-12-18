@@ -705,6 +705,8 @@ func (s *PeerSession) SnapshotInfo() contract.SessionInfo {
 	var links []contract.LinkMetricsSnapshot
 	var streamPrimary, dgramPrimary model.LinkID
 	var standby []model.LinkID
+	var activeChannels int
+	var migrations, datagramDrops uint64
 	if mux != nil {
 		links = mux.SnapshotLinks()
 		if pdp, ok := mux.(contract.PathDecisionProvider); ok {
@@ -712,6 +714,14 @@ func (s *PeerSession) SnapshotInfo() contract.SessionInfo {
 			streamPrimary = dec.StreamPrimary
 			dgramPrimary = dec.DatagramPrimary
 			standby = slices.Clone(dec.Standby)
+		}
+		if acc, ok := mux.(contract.ActiveChannelCounter); ok {
+			activeChannels = acc.ActiveChannelCount()
+		}
+		if smp, ok := mux.(contract.SessionMetricsProvider); ok {
+			sm := smp.SessionMetrics()
+			migrations = sm.Migrations
+			datagramDrops = sm.DatagramDrops
 		}
 	} else if ls != nil {
 		rawLinks := ls.Snapshot()
@@ -732,6 +742,9 @@ func (s *PeerSession) SnapshotInfo() contract.SessionInfo {
 		StreamPrimary:   streamPrimary,
 		DatagramPrimary: dgramPrimary,
 		Standby:         standby,
+		ActiveChannels:  activeChannels,
+		Migrations:      migrations,
+		DatagramDrops:   datagramDrops,
 		Links:           links,
 	}
 }

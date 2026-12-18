@@ -115,7 +115,12 @@ type MultipathMux struct {
 	lastEvalAt time.Time
 
 	evalWG sync.WaitGroup
+
+	migrations    atomic.Uint64
+	datagramDrops atomic.Uint64
 }
+
+var _ contract.SessionMetricsProvider = (*MultipathMux)(nil)
 
 // New creates a new unprovisioned MultipathMux with default Config.
 func New() *MultipathMux {
@@ -559,6 +564,7 @@ func (m *MultipathMux) SendExtDatagram(id model.ExtFrameID, payload *model.Buffe
 
 	if dl == nil {
 		payload.Release()
+		m.datagramDrops.Add(1)
 		m.logHotPathDrop(time.Now(), "no_datagram_primary_ext", 0, 0)
 		return nil
 	}
@@ -566,6 +572,7 @@ func (m *MultipathMux) SendExtDatagram(id model.ExtFrameID, payload *model.Buffe
 	frame := encodeExtDatagramFrame(id, payload)
 	if frame.Len() > dl.maxFrame {
 		frame.Release()
+		m.datagramDrops.Add(1)
 		return contract.ErrFrameTooLarge
 	}
 	dl.enqueueDatagram(frame)
@@ -642,6 +649,15 @@ func (m *MultipathMux) ActiveChannelCount() int {
 		return 0
 	}
 	return m.businessChannelCountLocked()
+}
+
+// SessionMetrics implements contract.SessionMetricsProvider, returning cumulative
+// session-level frame migration and datagram drop counters.
+func (m *MultipathMux) SessionMetrics() contract.SessionMetricsSnapshot {
+	return contract.SessionMetricsSnapshot{
+		Migrations:    m.migrations.Load(),
+		DatagramDrops: m.datagramDrops.Load(),
+	}
 }
 
 func (m *MultipathMux) businessChannelCountLocked() int {
@@ -923,6 +939,9 @@ func (m *MultipathMux) migrateLinkFramesLocked(failedLinkID, targetPrimary model
 		}
 		ch.sendMu.Unlock()
 	}
+	if migrated > 0 {
+		m.migrations.Add(uint64(migrated))
+	}
 	return migrated
 }
 
@@ -955,6 +974,9 @@ func (m *MultipathMux) migrateOrphanedFramesLocked(targetPrimary model.LinkID) i
 			}
 		}
 		ch.sendMu.Unlock()
+	}
+	if migrated > 0 {
+		m.migrations.Add(uint64(migrated))
 	}
 	return migrated
 }
@@ -1267,7 +1289,8 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 		return
 	}
 	raw := buf.Bytes()
-	if len(raw) == 0 {
+	frameLen := len(raw)
+	if frameLen == 0 {
 		buf.Release()
 		m.logHotPathDrop(time.Now(), "empty_frame", l.id, 0)
 		return
@@ -1288,7 +1311,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 			m.logHotPathDrop(now, "malformed_probe_ping", l.id, 0)
 			return
 		}
-		l.rxFrames.Add(1)
+		l.recordRxFrame(frameLen)
 		m.notifyLinkReceived(l, now)
 		// 04 §3: PONG must be sent back on the exact same link that received PING.
 		l.sendPong(p)
@@ -1300,7 +1323,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 			m.logHotPathDrop(now, "malformed_probe_pong", l.id, 0)
 			return
 		}
-		l.rxFrames.Add(1)
+		l.recordRxFrame(frameLen)
 		m.notifyLinkReceived(l, now)
 		changed, newState := l.handlePong(p, now)
 		if changed {
@@ -1321,7 +1344,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 			m.logHotPathDrop(now, "unexpected_raw_stream_frame_on_unreliable_link", l.id, 0)
 			return
 		}
-		l.rxFrames.Add(1)
+		l.recordRxFrame(frameLen)
 		m.notifyLinkReceived(l, now)
 		m.handleReliableL2Frame(buf, now)
 
@@ -1331,7 +1354,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 			m.logHotPathDrop(now, "unexpected_arq_segment_on_reliable_link", l.id, 0)
 			return
 		}
-		l.rxFrames.Add(1)
+		l.recordRxFrame(frameLen)
 		m.notifyLinkReceived(l, now)
 		outFrames, inFrames, err := l.kcp.input(raw[arqSegmentHdrSize:])
 		buf.Release()
@@ -1350,16 +1373,18 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 		hdr, err := decodeDatagramHeader(raw)
 		if err != nil {
 			buf.Release()
+			m.datagramDrops.Add(1)
 			m.logHotPathDrop(now, "malformed_datagram", l.id, 0)
 			return
 		}
-		l.rxFrames.Add(1)
+		l.recordRxFrame(frameLen)
 		m.notifyLinkReceived(l, now)
 		m.mu.Lock()
 		ch := m.channels[hdr.ChannelID]
 		m.mu.Unlock()
 		if ch == nil {
 			buf.Release()
+			m.datagramDrops.Add(1)
 			m.logHotPathDrop(now, "unknown_datagram_channel", l.id, hdr.ChannelID)
 			return
 		}
@@ -1369,19 +1394,22 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 		_, extID, err := decodeExtDatagramHeader(raw)
 		if err != nil {
 			buf.Release()
+			m.datagramDrops.Add(1)
 			m.logHotPathDrop(now, "malformed_ext_datagram", l.id, 0)
 			return
 		}
-		l.rxFrames.Add(1)
+		l.recordRxFrame(frameLen)
 		m.notifyLinkReceived(l, now)
 		if err := buf.TrimHead(extDatagramHdrSize); err != nil {
 			buf.Release()
+			m.datagramDrops.Add(1)
 			return
 		}
 		if m.binding.OnExtDatagram != nil {
 			m.binding.OnExtDatagram(extID, buf)
 		} else {
 			buf.Release()
+			m.datagramDrops.Add(1)
 		}
 
 	case frameTypeLinkGoaway:
@@ -1391,7 +1419,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 			m.logHotPathDrop(now, "malformed_link_goaway", l.id, 0)
 			return
 		}
-		l.rxFrames.Add(1)
+		l.recordRxFrame(frameLen)
 		m.notifyLinkReceived(l, now)
 		m.log().Debug("multipath received remote link goaway",
 			"peer", m.peerID(),
@@ -1519,6 +1547,7 @@ func (m *MultipathMux) sendStreamAck(channelID model.ChannelID, cumSeq uint64, w
 
 func (m *MultipathMux) sendDatagram(ctx context.Context, ch *multipathChannel, data []byte) error {
 	if len(data) > maxDatagramPayloadBytes {
+		m.datagramDrops.Add(1)
 		return contract.ErrFrameTooLarge
 	}
 
@@ -1532,12 +1561,14 @@ func (m *MultipathMux) sendDatagram(ctx context.Context, ch *multipathChannel, d
 
 	if dl == nil {
 		// 04 §4.3: drop immediately when no DatagramPrimary is available.
+		m.datagramDrops.Add(1)
 		m.logHotPathDrop(time.Now(), "no_datagram_primary", 0, ch.id)
 		return nil
 	}
 
 	maxFrag := dl.maxFrame - datagramHdrSize
 	if maxFrag <= 0 {
+		m.datagramDrops.Add(1)
 		return contract.ErrFrameTooLarge
 	}
 
@@ -1546,6 +1577,7 @@ func (m *MultipathMux) sendDatagram(ctx context.Context, ch *multipathChannel, d
 		fragTotal = (len(data) + maxFrag - 1) / maxFrag
 	}
 	if fragTotal > maxDatagramFragments {
+		m.datagramDrops.Add(1)
 		return contract.ErrFrameTooLarge
 	}
 

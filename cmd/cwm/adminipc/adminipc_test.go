@@ -250,6 +250,9 @@ func TestFetchStatusRoundTripAndLinkMetaDTO(t *testing.T) {
 						StreamPrimary:   7,
 						DatagramPrimary: 8,
 						Standby:         []model.LinkID{9},
+						ActiveChannels:  2,
+						Migrations:      4,
+						DatagramDrops:   1,
 						Links: []contract.LinkMetricsSnapshot{
 							{
 								LinkID:         7,
@@ -263,6 +266,10 @@ func TestFetchStatusRoundTripAndLinkMetaDTO(t *testing.T) {
 								LossRate:       0.005,
 								InFlightFrames: 3,
 								Score:          94.5,
+								TxBytes:        2048,
+								RxBytes:        4096,
+								TxFrames:       20,
+								RxFrames:       35,
 							},
 						},
 					},
@@ -283,6 +290,14 @@ func TestFetchStatusRoundTripAndLinkMetaDTO(t *testing.T) {
 						PluginID: "svc-in",
 						Name:     "listen",
 						Endpoint: model.EndpointDesc{Kind: model.EndpointKindIP, Value: "127.0.0.1:18080", Transport: "tcp"},
+					},
+				},
+				PacketSockets: []runtime.PacketSocketSnapshot{
+					{
+						ID:               "udp_main",
+						Local:            model.EndpointDesc{Kind: model.EndpointKindIP, Value: "0.0.0.0:17002", Transport: "udp"},
+						DroppedUnmatched: 5,
+						DroppedOverflow:  2,
 					},
 				},
 			},
@@ -328,11 +343,14 @@ func TestFetchStatusRoundTripAndLinkMetaDTO(t *testing.T) {
 	if sess.SessionID != sid || sess.StreamPrimary != 7 || sess.DatagramPrimary != 8 || len(sess.Standby) != 1 || sess.Standby[0] != 9 {
 		t.Fatalf("unexpected session routing fields: %+v", sess)
 	}
+	if sess.ActiveChannels != 2 || sess.Migrations != 4 || sess.DatagramDrops != 1 {
+		t.Fatalf("unexpected session telemetry fields: %+v", sess)
+	}
 	if len(sess.Links) != 1 || sess.Links[0].Meta == nil {
 		t.Fatalf("expected 1 link with Meta, got %+v", sess.Links)
 	}
 	lm := sess.Links[0]
-	if lm.LinkID != 7 || lm.SmoothedRTT != 17*time.Millisecond || lm.Score != 94.5 {
+	if lm.LinkID != 7 || lm.SmoothedRTT != 17*time.Millisecond || lm.Score != 94.5 || lm.TxBytes != 2048 || lm.RxBytes != 4096 || lm.TxFrames != 20 || lm.RxFrames != 35 {
 		t.Fatalf("unexpected link metrics: %+v", lm)
 	}
 	if lm.Meta.Local.Value != "127.0.0.1:17001" || lm.Meta.ImmediateRemote.Value != "10.0.0.2:44321" {
@@ -349,6 +367,9 @@ func TestFetchStatusRoundTripAndLinkMetaDTO(t *testing.T) {
 	}
 	if len(net.LocalEndpoints) != 1 || net.LocalEndpoints[0].Endpoint.Value != "127.0.0.1:18080" {
 		t.Fatalf("unexpected local endpoints: %+v", net.LocalEndpoints)
+	}
+	if len(net.PacketSockets) != 1 || net.PacketSockets[0].ID != "udp_main" || net.PacketSockets[0].DroppedUnmatched != 5 || net.PacketSockets[0].DroppedOverflow != 2 {
+		t.Fatalf("unexpected packet sockets: %+v", net.PacketSockets)
 	}
 
 	// Verify FetchStatus surfaces HTTP error status cleanly.

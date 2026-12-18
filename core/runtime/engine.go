@@ -35,6 +35,8 @@ type NetworkSnapshot struct {
 	Sessions       []contract.SessionInfo    `json:"sessions"`
 	Catalog        []model.ServiceDescriptor `json:"catalog"`
 	LocalEndpoints []LocalEndpointInfo       `json:"local_endpoints"`
+	PacketSockets  []PacketSocketSnapshot    `json:"packet_sockets,omitempty"`
+	ServiceStats   []ServiceStatsSnapshot    `json:"service_stats,omitempty"`
 }
 
 // LocalEndpointInfo records a plugin-announced local listening endpoint.
@@ -42,6 +44,22 @@ type LocalEndpointInfo struct {
 	PluginID string             `json:"plugin_id"`
 	Name     string             `json:"name"`
 	Endpoint model.EndpointDesc `json:"endpoint"`
+}
+
+// PacketSocketSnapshot records health and drop counters for a SharedPacketSocket.
+type PacketSocketSnapshot struct {
+	ID               string             `json:"id"`
+	Local            model.EndpointDesc `json:"local"`
+	DroppedUnmatched uint64             `json:"dropped_unmatched"`
+	DroppedOverflow  uint64             `json:"dropped_overflow"`
+}
+
+// ServiceStatsSnapshot records optional numeric counters exposed by a service plugin
+// implementing contract.PluginStatsProvider.
+type ServiceStatsSnapshot struct {
+	PluginID   string            `json:"plugin_id"`
+	PluginType string            `json:"plugin_type"`
+	Stats      map[string]uint64 `json:"stats"`
 }
 
 // EngineRuntime orchestrates 1..K isolated NetworkRuntime instances and process-wide shared state.
