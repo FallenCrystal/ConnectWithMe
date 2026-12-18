@@ -164,11 +164,15 @@ func (p *Plugin) Stop(_ context.Context) error {
 		toWithdraw = append(toWithdraw, ent.id)
 	}
 	p.bySocket = make(map[string]publishedEntry)
+	logger := p.logger
 	p.mu.Unlock()
 
 	if h != nil {
 		for _, id := range toWithdraw {
 			h.WithdrawCandidate(id)
+		}
+		if len(toWithdraw) > 0 && logger != nil {
+			logger.Debug("discovery.peer_reflexive withdrew reflexive candidates on stop", "count", len(toWithdraw))
 		}
 	}
 	return nil
@@ -211,8 +215,8 @@ func (p *Plugin) handleObserved(ctx context.Context, oe contract.ObservedEndpoin
 
 	if oe.Transport != "udp" || oe.SocketID == "" {
 		if logger != nil {
-			logger.Debug("observed endpoint ignored for candidate publishing",
-				"reporter", oe.Reporter, "transport", oe.Transport, "socket_id", oe.SocketID, "endpoint", oe.Endpoint.String())
+			logger.Debug("discovery.peer_reflexive observed endpoint ignored for candidate publishing",
+				"peer", oe.Reporter, "transport", oe.Transport, "socket_id", oe.SocketID, "remote", oe.Endpoint.String(), "reason", "non_udp_or_no_socket")
 		}
 		return
 	}
@@ -230,8 +234,8 @@ func (p *Plugin) handleObserved(ctx context.Context, oe contract.ObservedEndpoin
 	}
 	if !isAnchor {
 		if logger != nil {
-			logger.Debug("ignoring observed endpoint from non-anchor peer",
-				"reporter", oe.Reporter, "socket_id", oe.SocketID)
+			logger.Debug("discovery.peer_reflexive ignoring observed endpoint from non-anchor peer",
+				"peer", oe.Reporter, "socket_id", oe.SocketID, "reason", "not_anchor")
 		}
 		return
 	}
@@ -242,8 +246,8 @@ func (p *Plugin) handleObserved(ctx context.Context, oe contract.ObservedEndpoin
 	ap, err := netip.ParseAddrPort(oe.Endpoint.Value)
 	if err != nil || !ap.IsValid() || ap.Port() == 0 || ap.Addr().IsUnspecified() {
 		if logger != nil {
-			logger.Debug("ignoring invalid udp observed endpoint",
-				"reporter", oe.Reporter, "socket_id", oe.SocketID, "value", oe.Endpoint.Value)
+			logger.Debug("discovery.peer_reflexive ignoring invalid udp observed endpoint",
+				"peer", oe.Reporter, "socket_id", oe.SocketID, "remote", oe.Endpoint.Value, "reason", "invalid_endpoint")
 		}
 		return
 	}
@@ -274,6 +278,15 @@ func (p *Plugin) handleObserved(ctx context.Context, oe contract.ObservedEndpoin
 
 	if hadPrev && prev.id != newID {
 		h.WithdrawCandidate(prev.id)
+		if logger != nil {
+			logger.Info("discovery.peer_reflexive reflexive UDP endpoint changed",
+				"peer", oe.Reporter, "socket_id", oe.SocketID,
+				"previous_remote", prev.addr, "remote", addrStr,
+				"previous_candidate_id", prev.id, "candidate_id", newID)
+		}
+	} else if logger != nil {
+		logger.Info("discovery.peer_reflexive published reflexive UDP candidate",
+			"peer", oe.Reporter, "socket_id", oe.SocketID, "remote", addrStr, "candidate_id", newID)
 	}
 
 	cand := model.Candidate{

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ConnectWithMe/core/contract"
+	"ConnectWithMe/core/events"
 	"ConnectWithMe/core/model"
 	"ConnectWithMe/core/registry"
 	"ConnectWithMe/core/schema"
@@ -153,6 +154,7 @@ type Plugin struct {
 	serverCircuits map[circuitKey]*serverCircuit
 	clientCircuits map[circuitKey]*RelayLink
 	limiter        *tokenBucket
+	dropRL         *events.RateLimiter
 
 	wg sync.WaitGroup
 }
@@ -166,6 +168,7 @@ func New() *Plugin {
 		pendingOpens:   make(map[uint64]pendingOpenEntry),
 		serverCircuits: make(map[circuitKey]*serverCircuit),
 		clientCircuits: make(map[circuitKey]*RelayLink),
+		dropRL:         events.NewRateLimiter(events.DefaultRateLimitInterval),
 	}
 }
 
@@ -290,6 +293,17 @@ func (p *Plugin) Start(ctx context.Context) error {
 	go p.eventLoop(runCtx, evCh)
 	go p.idleLoop(runCtx, cfg.RelayIdleTimeout.AsDuration())
 
+	p.mu.Lock()
+	logger := p.logger
+	p.mu.Unlock()
+	if logger != nil {
+		logger.Info("discovery.host_relay started",
+			"enable_relay_server", cfg.EnableRelayServer,
+			"enable_relay_client", cfg.EnableRelayClient,
+			"relay_mtu", cfg.RelayMTU,
+		)
+	}
+
 	return nil
 }
 
@@ -377,6 +391,16 @@ func (p *Plugin) Stop(ctx context.Context) error {
 	}
 
 	p.wg.Wait()
+	p.mu.Lock()
+	logger := p.logger
+	p.mu.Unlock()
+	if logger != nil {
+		logger.Info("discovery.host_relay stopped",
+			"withdrawn_candidates", len(pubIDs),
+			"closed_client_circuits", len(clients),
+			"closed_server_circuits", len(servers)/2,
+		)
+	}
 	return nil
 }
 
@@ -426,6 +450,7 @@ func (p *Plugin) handleSessionDown(peer model.NodeID) {
 	}
 	p.mu.Lock()
 	h := p.host
+	logger := p.logger
 	candID, hadCand := p.publishedPeers[peer]
 	if hadCand {
 		delete(p.publishedPeers, peer)
@@ -434,6 +459,10 @@ func (p *Plugin) handleSessionDown(peer model.NodeID) {
 
 	if h != nil && hadCand {
 		h.WithdrawCandidate(candID)
+		if logger != nil {
+			logger.Debug("discovery.host_relay withdrew relay candidate on session down",
+				"peer", peer, "candidate_id", candID)
+		}
 	}
 
 	// Tear down any server circuits involving this peer and notify the opposite side.
@@ -456,6 +485,10 @@ func (p *Plugin) handleSessionDown(peer model.NodeID) {
 	p.circuitMu.Unlock()
 
 	if h != nil && len(notifyPeers) > 0 {
+		if logger != nil {
+			logger.Debug("discovery.host_relay tearing down relay circuits after session down",
+				"peer", peer, "closed_circuits", len(notifyPeers))
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		for _, np := range notifyPeers {
 			p.sendSignal(ctx, h, np.peer, relaySignal{Type: sigRelayClose, CID: np.cid})
@@ -472,6 +505,7 @@ func (p *Plugin) publishRelayCandidate(target model.NodeID) {
 	}
 	h := p.host
 	cfg := p.cfg
+	logger := p.logger
 	instID := p.instanceID
 	if instID == "" {
 		instID = PluginType
@@ -502,6 +536,10 @@ func (p *Plugin) publishRelayCandidate(target model.NodeID) {
 		Scope:        model.ScopeNetwork,
 		IssuedAt:     time.Now(),
 	})
+	if logger != nil {
+		logger.Debug("discovery.host_relay published relay candidate",
+			"peer", target, "candidate_id", candID, "priority", cfg.RelayPriority)
+	}
 }
 
 func (p *Plugin) idleLoop(ctx context.Context, timeout time.Duration) {
@@ -533,6 +571,7 @@ func (p *Plugin) evictIdleCircuits(ctx context.Context, now time.Time, timeout t
 	p.mu.Lock()
 	h := p.host
 	started := p.started
+	logger := p.logger
 	p.mu.Unlock()
 	if !started || h == nil {
 		return
@@ -558,6 +597,10 @@ func (p *Plugin) evictIdleCircuits(ctx context.Context, now time.Time, timeout t
 	closeCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	for _, sc := range expired {
+		if logger != nil {
+			logger.Debug("discovery.host_relay reaped idle relay circuit",
+				"peer", sc.selfPeer, "target", sc.dstPeer, "circuit_id", sc.selfCID, "reason", "idle_timeout")
+		}
 		p.sendSignal(closeCtx, h, sc.selfPeer, relaySignal{Type: sigRelayClose, CID: sc.selfCID})
 		p.sendSignal(closeCtx, h, sc.dstPeer, relaySignal{Type: sigRelayClose, CID: sc.dstCID})
 	}
@@ -566,6 +609,12 @@ func (p *Plugin) evictIdleCircuits(ctx context.Context, now time.Time, timeout t
 func (p *Plugin) handleSignal(ctx context.Context, msg contract.SignalMessage) {
 	var sig relaySignal
 	if err := json.Unmarshal(msg.Payload, &sig); err != nil {
+		p.mu.Lock()
+		logger := p.logger
+		p.mu.Unlock()
+		if logger != nil {
+			logger.Debug("discovery.host_relay invalid relay signal payload", "peer", msg.From, "err", err)
+		}
 		return
 	}
 
@@ -609,12 +658,17 @@ func (p *Plugin) handleRelayOpen(ctx context.Context, fromB model.NodeID, sig re
 	started := p.started
 	cfg := p.cfg
 	h := p.host
+	logger := p.logger
 	p.mu.Unlock()
 
 	if !started || h == nil {
 		return
 	}
 	sendErr := func(code string) {
+		if logger != nil {
+			logger.Warn("discovery.host_relay rejected relay_open",
+				"peer", fromB, "target", sig.Target, "code", code, "reason", code)
+		}
 		p.sendSignal(ctx, h, fromB, relaySignal{
 			Type:  sigRelayOpenErr,
 			ReqID: sig.ReqID,
@@ -699,6 +753,10 @@ func (p *Plugin) handleRelayOpen(ctx context.Context, fromB model.NodeID, sig re
 		delete(p.serverCircuits, keyB)
 		delete(p.serverCircuits, keyA)
 		p.circuitMu.Unlock()
+		if logger != nil {
+			logger.Warn("discovery.host_relay failed to send relay_incoming to target",
+				"peer", fromB, "target", targetA, "circuit_id", cidA, "err", err)
+		}
 		sendErr("target_unreachable")
 		return
 	}
@@ -713,7 +771,17 @@ func (p *Plugin) handleRelayOpen(ctx context.Context, fromB model.NodeID, sig re
 		delete(p.serverCircuits, keyB)
 		delete(p.serverCircuits, keyA)
 		p.circuitMu.Unlock()
+		if logger != nil {
+			logger.Warn("discovery.host_relay failed to send relay_open_ok to initiator",
+				"peer", fromB, "target", targetA, "circuit_id", cidB, "err", err)
+		}
 		p.sendSignal(ctx, h, targetA, relaySignal{Type: sigRelayClose, CID: cidA})
+		return
+	}
+
+	if logger != nil {
+		logger.Debug("discovery.host_relay established relay circuit",
+			"peer", fromB, "target", targetA, "circuit_id", cidB, "target_circuit_id", cidA, "mtu", cfg.RelayMTU)
 	}
 }
 
@@ -735,6 +803,7 @@ func (p *Plugin) handleRelayIncoming(via model.NodeID, sig relaySignal) {
 	started := p.started
 	cfg := p.cfg
 	h := p.host
+	logger := p.logger
 	runCtx := p.runCtx
 	instID := p.instanceID
 	if instID == "" {
@@ -746,6 +815,10 @@ func (p *Plugin) handleRelayIncoming(via model.NodeID, sig relaySignal) {
 		return
 	}
 	if !cfg.EnableRelayClient {
+		if logger != nil {
+			logger.Warn("discovery.host_relay rejected relay_incoming because relay client is disabled",
+				"peer", sig.From, "via", via, "circuit_id", sig.CID, "reason", "relay_client_disabled")
+		}
 		p.sendSignal(runCtx, h, via, relaySignal{Type: sigRelayClose, CID: sig.CID})
 		return
 	}
@@ -801,9 +874,18 @@ func (p *Plugin) handleRelayIncoming(via model.NodeID, sig relaySignal) {
 	p.wg.Add(1)
 	p.mu.Unlock()
 
+	if logger != nil {
+		logger.Debug("discovery.host_relay accepted incoming relay circuit",
+			"direction", "inbound", "peer", sig.From, "via", via, "circuit_id", sig.CID, "mtu", sig.MTU)
+	}
+
 	go func() {
 		defer p.wg.Done()
 		if err := h.AcceptDynamicInbound(runCtx, link, nil); err != nil {
+			if logger != nil {
+				logger.Debug("discovery.host_relay AcceptDynamicInbound failed",
+					"peer", sig.From, "via", via, "circuit_id", sig.CID, "err", err)
+			}
 			_ = link.Close()
 		}
 	}()
@@ -815,6 +897,7 @@ func (p *Plugin) handleRelayClose(ctx context.Context, from model.NodeID, cid ui
 	}
 	p.mu.Lock()
 	h := p.host
+	logger := p.logger
 	p.mu.Unlock()
 
 	key := circuitKey{peer: from, cid: cid}
@@ -837,9 +920,16 @@ func (p *Plugin) handleRelayClose(ctx context.Context, from model.NodeID, cid ui
 	p.circuitMu.Unlock()
 
 	if clientLink != nil {
+		if logger != nil {
+			logger.Debug("discovery.host_relay closed client relay circuit", "peer", from, "circuit_id", cid)
+		}
 		_ = clientLink.closeNoNotify()
 	}
 	if h != nil && notifyPeer != "" {
+		if logger != nil {
+			logger.Debug("discovery.host_relay closed server relay circuit",
+				"peer", from, "target", notifyPeer, "circuit_id", cid, "target_circuit_id", notifyCID)
+		}
 		p.sendSignal(ctx, h, notifyPeer, relaySignal{Type: sigRelayClose, CID: notifyCID})
 	}
 }
@@ -878,6 +968,7 @@ func (p *Plugin) handleExtDatagram(from model.NodeID, payload *model.Buffer) {
 	started := p.started
 	cfg := p.cfg
 	h := p.host
+	logger := p.logger
 	p.mu.Unlock()
 
 	if !started || h == nil || payload.Len() < 4 {
@@ -916,6 +1007,10 @@ func (p *Plugin) handleExtDatagram(from model.NodeID, payload *model.Buffer) {
 	if sc == nil {
 		p.circuitMu.Unlock()
 		payload.Release()
+		if emit, sup := p.dropRL.Allow(now); emit && logger != nil {
+			logger.Debug("discovery.host_relay dropped datagram for unknown circuit",
+				"peer", from, "circuit_id", cid, "reason", "unknown_circuit", "suppressed", sup)
+		}
 		return
 	}
 	sc.lastActive.Store(now.UnixNano())
@@ -929,11 +1024,20 @@ func (p *Plugin) handleExtDatagram(from model.NodeID, payload *model.Buffer) {
 
 	if !allowed {
 		payload.Release()
+		if emit, sup := p.dropRL.Allow(now); emit && logger != nil {
+			logger.Debug("discovery.host_relay dropped datagram due to bandwidth limit",
+				"peer", from, "target", dstPeer, "circuit_id", cid, "reason", "bandwidth_limit", "suppressed", sup)
+		}
 		return
 	}
 
 	binary.BigEndian.PutUint32(payload.Bytes()[:4], dstCID)
-	_ = h.SendExtDatagram(dstPeer, RelayExtFrameID, payload)
+	if err := h.SendExtDatagram(dstPeer, RelayExtFrameID, payload); err != nil {
+		if emit, sup := p.dropRL.Allow(now); emit && logger != nil {
+			logger.Debug("discovery.host_relay forward ext datagram failed",
+				"peer", from, "target", dstPeer, "circuit_id", cid, "err", err, "suppressed", sup)
+		}
+	}
 }
 
 func (p *Plugin) sendSignal(ctx context.Context, h contract.NetworkHost, target model.NodeID, sig relaySignal) error {
@@ -982,6 +1086,7 @@ func (c *connector) Connect(ctx context.Context, target model.NodeID, rawSpec an
 	started := p.started
 	cfg := p.cfg
 	h := p.host
+	logger := p.logger
 	runCtx := p.runCtx
 	instID := p.instanceID
 	if instID == "" {
@@ -1019,6 +1124,10 @@ func (c *connector) Connect(ctx context.Context, target model.NodeID, rawSpec an
 		ReqID:  reqID,
 		Target: target,
 	}); err != nil {
+		if logger != nil {
+			logger.Debug("discovery.host_relay failed to send relay_open",
+				"peer", target, "via", spec.Via, "err", err)
+		}
 		return nil, err
 	}
 
@@ -1026,12 +1135,20 @@ func (c *connector) Connect(ctx context.Context, target model.NodeID, rawSpec an
 	select {
 	case res = <-respCh:
 	case <-ctx.Done():
+		if logger != nil {
+			logger.Debug("discovery.host_relay relay_open timed out or cancelled",
+				"peer", target, "via", spec.Via, "err", ctx.Err())
+		}
 		return nil, ctx.Err()
 	case <-runCtx.Done():
 		return nil, contract.ErrClosed
 	}
 
 	if !res.ok {
+		if logger != nil {
+			logger.Debug("discovery.host_relay relay_open rejected by anchor",
+				"peer", target, "via", spec.Via, "code", res.code)
+		}
 		return nil, fmt.Errorf("discovery.host_relay: relay_open failed (%s)", res.code)
 	}
 	if res.cid == 0 {
@@ -1082,6 +1199,10 @@ func (c *connector) Connect(ctx context.Context, target model.NodeID, rawSpec an
 		return nil, contract.ErrClosed
 	}
 
+	if logger != nil {
+		logger.Debug("discovery.host_relay opened outbound relay circuit",
+			"direction", "outbound", "peer", target, "via", spec.Via, "circuit_id", res.cid, "mtu", mtu)
+	}
 	return link, nil
 }
 

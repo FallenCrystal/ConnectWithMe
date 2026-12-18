@@ -13,8 +13,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -117,33 +119,36 @@ type Plugin struct {
 	mu     sync.RWMutex
 	cfg    Config
 	tlsCfg *cryptotls.Config
+	logger *slog.Logger
 }
 
 // New creates a new decorator.tls instance.
 func New() *Plugin {
-	return &Plugin{}
+	return &Plugin{
+		logger: slog.Default(),
+	}
 }
 
 func (p *Plugin) Type() string {
 	return PluginType
 }
 
-// Provision loads certificates or prepares client verification settings without opening sockets.
-func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+func buildTLSConfig(ctx contract.ProvisionContext, rawCfg any, logger *slog.Logger) (Config, *cryptotls.Config, error) {
 	var cfg Config
 	switch v := rawCfg.(type) {
 	case *Config:
 		if v == nil {
-			return errors.New("decorator.tls: nil config")
+			return Config{}, nil, errors.New("decorator.tls: nil config")
 		}
 		cfg = *v
 	case Config:
 		cfg = v
 	default:
-		return fmt.Errorf("decorator.tls: unexpected config type %T", rawCfg)
+		return Config{}, nil, fmt.Errorf("decorator.tls: unexpected config type %T", rawCfg)
 	}
+	cfg.PinnedCertSHA256 = slices.Clone(cfg.PinnedCertSHA256)
 	if err := cfg.Validate(); err != nil {
-		return err
+		return Config{}, nil, err
 	}
 
 	resolve := func(fp schema.FilePath) string {
@@ -159,14 +164,22 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 		var cert cryptotls.Certificate
 		var err error
 		if cfg.CertFile != "" {
-			cert, err = cryptotls.LoadX509KeyPair(resolve(cfg.CertFile), resolve(cfg.KeyFile))
+			certPath := resolve(cfg.CertFile)
+			keyPath := resolve(cfg.KeyFile)
+			cert, err = cryptotls.LoadX509KeyPair(certPath, keyPath)
 			if err != nil {
-				return fmt.Errorf("decorator.tls: load key pair: %w", err)
+				return Config{}, nil, fmt.Errorf("decorator.tls: load key pair: %w", err)
+			}
+			if logger != nil {
+				logger.Debug("decorator.tls loaded server certificate", "cert_file", certPath, "key_file", keyPath)
 			}
 		} else {
 			cert, err = generateSelfSignedCert()
 			if err != nil {
-				return fmt.Errorf("decorator.tls: generate self-signed cert: %w", err)
+				return Config{}, nil, fmt.Errorf("decorator.tls: generate self-signed cert: %w", err)
+			}
+			if logger != nil {
+				logger.Debug("decorator.tls generated in-memory self-signed server certificate")
 			}
 		}
 		tlsCfg = &cryptotls.Config{
@@ -179,7 +192,7 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 		for _, raw := range cfg.PinnedCertSHA256 {
 			pin, err := parseSHA256Pin(raw)
 			if err != nil {
-				return err
+				return Config{}, nil, err
 			}
 			pins = append(pins, pin)
 		}
@@ -189,8 +202,14 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 			InsecureSkipVerify: cfg.InsecureSkipVerify || len(pins) > 0,
 		}
 		if len(pins) > 0 {
+			serverName := cfg.ServerName
+			pinLogger := logger
 			tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 				if len(rawCerts) == 0 {
+					if pinLogger != nil {
+						pinLogger.Warn("decorator.tls peer certificate verification failed",
+							"server_name", serverName, "reason", "no_certificate")
+					}
 					return errors.New("decorator.tls: peer presented no certificates")
 				}
 				sum := sha256.Sum256(rawCerts[0])
@@ -199,15 +218,74 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 						return nil
 					}
 				}
+				if pinLogger != nil {
+					pinLogger.Warn("decorator.tls peer certificate SHA-256 pin mismatch",
+						"server_name", serverName, "reason", "pin_mismatch")
+				}
 				return errors.New("decorator.tls: peer certificate SHA-256 does not match pinned_cert_sha256")
 			}
 		}
+	}
+	return cfg, tlsCfg, nil
+}
+
+// Provision loads certificates or prepares client verification settings without opening sockets.
+func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+	p.mu.RLock()
+	logger := p.logger
+	p.mu.RUnlock()
+	if ctx.Logger != nil {
+		logger = ctx.Logger
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	cfg, tlsCfg, err := buildTLSConfig(ctx, rawCfg, logger)
+	if err != nil {
+		return err
 	}
 
 	p.mu.Lock()
 	p.cfg = cfg
 	p.tlsCfg = tlsCfg
+	p.logger = logger
 	p.mu.Unlock()
+	return nil
+}
+
+// Reload atomically re-reads PEM certificates or rebuilds client TLS verification settings.
+// Any error leaves the existing TLS configuration intact.
+func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
+	p.mu.RLock()
+	logger := p.logger
+	p.mu.RUnlock()
+	if ctx.Logger != nil {
+		logger = ctx.Logger
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	cfg, tlsCfg, err := buildTLSConfig(ctx, rawCfg, logger)
+	if err != nil {
+		logger.Warn("decorator.tls reload failed; keeping previous configuration", "err", err)
+		return err
+	}
+
+	p.mu.Lock()
+	p.cfg = cfg
+	p.tlsCfg = tlsCfg
+	p.logger = logger
+	p.mu.Unlock()
+
+	logger.Info("decorator.tls reloaded",
+		"mode", cfg.Mode,
+		"cert_file", string(cfg.CertFile),
+		"key_file", string(cfg.KeyFile),
+		"auto_self_signed", cfg.AutoSelfSigned,
+		"pinned_certs", len(cfg.PinnedCertSHA256),
+	)
 	return nil
 }
 
@@ -227,20 +305,27 @@ func (p *Plugin) Decorate(ctx context.Context, link contract.RawLink) (contract.
 	p.mu.RLock()
 	cfg := p.cfg
 	tlsCfg := p.tlsCfg
+	logger := p.logger
 	p.mu.RUnlock()
+	if logger == nil {
+		logger = slog.Default()
+	}
 
 	if tlsCfg == nil {
 		return nil, errors.New("decorator.tls: plugin not provisioned")
 	}
 
+	effRemote := link.Meta().EffectiveRemote()
 	dir := link.Meta().Direction()
 	switch cfg.Mode {
 	case ModeServer:
 		if dir != model.DirectionInbound {
+			logger.Warn("decorator.tls direction mismatch", "mode", cfg.Mode, "direction", "outbound", "remote", effRemote.String())
 			return nil, errors.New("decorator.tls: server mode only supports inbound links")
 		}
 	case ModeClient:
 		if dir != model.DirectionOutbound {
+			logger.Warn("decorator.tls direction mismatch", "mode", cfg.Mode, "direction", "inbound", "remote", effRemote.String())
 			return nil, errors.New("decorator.tls: client mode only supports outbound links")
 		}
 	default:
@@ -250,7 +335,7 @@ func (p *Plugin) Decorate(ctx context.Context, link contract.RawLink) (contract.
 	conn := &streamNetConn{
 		stream: stream,
 		local:  epNetAddr{ep: link.Meta().Local()},
-		remote: epNetAddr{ep: link.Meta().EffectiveRemote()},
+		remote: epNetAddr{ep: effRemote},
 	}
 
 	var tlsConn *cryptotls.Conn
@@ -262,8 +347,13 @@ func (p *Plugin) Decorate(ctx context.Context, link contract.RawLink) (contract.
 
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = tlsConn.Close()
+		logger.Warn("decorator.tls handshake failed",
+			"mode", cfg.Mode, "remote", effRemote.String(), "server_name", cfg.ServerName, "err", err)
 		return nil, fmt.Errorf("decorator.tls: handshake failed: %w", err)
 	}
+
+	logger.Debug("decorator.tls handshake succeeded",
+		"mode", cfg.Mode, "remote", effRemote.String(), "server_name", cfg.ServerName)
 
 	return &tlsLink{
 		meta:   link.Meta(),

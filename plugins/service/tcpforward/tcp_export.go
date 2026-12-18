@@ -121,6 +121,12 @@ func (p *ExportPlugin) Start(ctx context.Context) error {
 
 	unpub, err := h.PublishService(desc, codecs, p.acceptChannel)
 	if err != nil {
+		p.mu.Lock()
+		logger := p.logger
+		p.mu.Unlock()
+		if logger != nil {
+			logger.Error("service.tcp_export publish failed", "service_id", cfg.ServiceID, "target", cfg.Target, "err", err)
+		}
 		cancel()
 		return err
 	}
@@ -134,7 +140,11 @@ func (p *ExportPlugin) Start(ctx context.Context) error {
 	}
 	p.unpublish = unpub
 	p.started = true
+	logger := p.logger
 	p.mu.Unlock()
+	if logger != nil {
+		logger.Info("service.tcp_export published service", "service_id", cfg.ServiceID, "target", cfg.Target)
+	}
 	return nil
 }
 
@@ -163,7 +173,8 @@ func (p *ExportPlugin) acceptChannel(_ context.Context, ch contract.Channel) {
 	conn, err := dialer.DialContext(dialCtx, "tcp", cfg.Target)
 	if err != nil {
 		if logger != nil {
-			logger.Debug("tcp_export dial target failed", "service_id", cfg.ServiceID, "target", cfg.Target, "err", err)
+			logger.Debug("tcp_export dial target failed",
+				"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "target", cfg.Target, "err", err)
 		}
 		_ = ch.Reset(resetCodeTargetUnreachable)
 		return
@@ -188,18 +199,27 @@ func (p *ExportPlugin) acceptChannel(_ context.Context, ch contract.Channel) {
 		p.connsMu.Lock()
 		delete(p.active, id)
 		p.connsMu.Unlock()
+		if logger != nil {
+			logger.Debug("service.tcp_export session closed",
+				"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "target", cfg.Target)
+		}
 	}()
 
 	stream, err := ch.AsStream()
 	if err != nil {
 		if logger != nil {
-			logger.Warn("tcp_export AsStream failed", "service_id", cfg.ServiceID, "err", err)
+			logger.Warn("tcp_export AsStream failed",
+				"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "err", err)
 		}
 		_ = conn.Close()
 		_ = ch.Reset(resetCodeInternal)
 		return
 	}
 
+	if logger != nil {
+		logger.Debug("service.tcp_export accepted channel",
+			"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "target", cfg.Target)
+	}
 	relayBidirectional(stream, conn)
 }
 
@@ -214,6 +234,8 @@ func (p *ExportPlugin) Stop(ctx context.Context) error {
 	p.unpublish = nil
 	cancel := p.cancel
 	p.cancel = nil
+	logger := p.logger
+	serviceID := p.cfg.ServiceID
 	p.mu.Unlock()
 
 	if unpub != nil {
@@ -233,6 +255,10 @@ func (p *ExportPlugin) Stop(ctx context.Context) error {
 	for _, r := range relays {
 		_ = r.conn.Close()
 		_ = r.ch.Close()
+	}
+
+	if logger != nil {
+		logger.Info("service.tcp_export stopped", "service_id", serviceID, "closed_sessions", len(relays))
 	}
 
 	done := make(chan struct{})

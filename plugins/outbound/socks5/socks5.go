@@ -6,14 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ConnectWithMe/core/contract"
+	"ConnectWithMe/core/events"
 	"ConnectWithMe/core/model"
 	"ConnectWithMe/core/registry"
 	"ConnectWithMe/core/schema"
@@ -90,6 +93,8 @@ type Plugin struct {
 	cfg        Config
 	instanceID string
 	host       contract.NetworkHost
+	logger     *slog.Logger
+	hostLogger *slog.Logger
 }
 
 // New creates a new outbound.socks5 instance.
@@ -103,15 +108,28 @@ func (p *Plugin) Type() string {
 	return PluginType
 }
 
+func safeHostLogger(h contract.NetworkHost) (l *slog.Logger) {
+	if h == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			l = nil
+		}
+	}()
+	return h.Logger()
+}
+
 // BindNetworkHost binds the runtime host for lazy upstream outbound resolution.
 func (p *Plugin) BindNetworkHost(h contract.NetworkHost) {
+	hl := safeHostLogger(h)
 	p.mu.Lock()
 	p.host = h
+	p.hostLogger = hl
 	p.mu.Unlock()
 }
 
-// Provision stores and validates the plugin configuration.
-func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+func parseAndValidateConfig(rawCfg any) (Config, error) {
 	var cfg Config
 	switch v := rawCfg.(type) {
 	case *Config:
@@ -123,30 +141,78 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	case Config:
 		cfg = v
 	default:
-		return fmt.Errorf("outbound.socks5: unexpected config type %T", rawCfg)
+		return Config{}, fmt.Errorf("outbound.socks5: unexpected config type %T", rawCfg)
 	}
 	if cfg.ConnectTimeout == 0 {
 		cfg.ConnectTimeout = schema.Duration(defaultConnectTimeout)
 	}
 	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Provision stores and validates the plugin configuration.
+func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, err := parseAndValidateConfig(rawCfg)
+	if err != nil {
 		return err
 	}
 
 	p.mu.Lock()
 	p.cfg = cfg
 	p.instanceID = ctx.InstanceID
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
 	p.mu.Unlock()
 	return nil
 }
 
-func (p *Plugin) snapshot() (Config, string, contract.NetworkHost) {
+// Reload atomically validates and applies updated SOCKS5 settings for subsequent connections.
+func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, err := parseAndValidateConfig(rawCfg)
+	if err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	p.cfg = cfg
+	if ctx.InstanceID != "" {
+		p.instanceID = ctx.InstanceID
+	}
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
+	logger := p.logger
+	p.mu.Unlock()
+
+	if logger != nil {
+		// Never log cfg.Password plaintext; keep SecretString redaction guarantees intact.
+		logger.Info("outbound.socks5 reloaded",
+			"remote", cfg.Server,
+			"upstream", cfg.Upstream,
+			"has_auth", cfg.Username != "" || cfg.Password.Raw() != "",
+		)
+	}
+	return nil
+}
+
+func (p *Plugin) snapshot() (Config, string, contract.NetworkHost, *slog.Logger) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	id := p.instanceID
 	if id == "" {
 		id = PluginType
 	}
-	return p.cfg, id, p.host
+	l := p.logger
+	if l == nil {
+		l = p.hostLogger
+	}
+	if l == nil {
+		l = slog.Default()
+	}
+	return p.cfg, id, p.host, l
 }
 
 func nextChainCtx(ctx context.Context) (context.Context, error) {
@@ -218,7 +284,7 @@ func (p *Plugin) DialStream(ctx context.Context, target model.EndpointDesc) (con
 		return nil, model.EndpointDesc{}, model.EndpointDesc{}, fmt.Errorf("outbound.socks5: unsupported target endpoint kind %q", target.Kind)
 	}
 
-	cfg, viaID, host := p.snapshot()
+	cfg, viaID, host, logger := p.snapshot()
 	dialCtx := ctx
 	var cancel context.CancelFunc
 	if cfg.ConnectTimeout.AsDuration() > 0 {
@@ -228,6 +294,8 @@ func (p *Plugin) DialStream(ctx context.Context, target model.EndpointDesc) (con
 
 	stream, localEP, _, err := dialUpstreamStream(dialCtx, host, cfg.Upstream, cfg.Server)
 	if err != nil {
+		logger.Debug("outbound.socks5 dial proxy server failed",
+			"remote", target.String(), "proxy", cfg.Server, "upstream", cfg.Upstream, "err", err)
 		return nil, model.EndpointDesc{}, model.EndpointDesc{}, err
 	}
 
@@ -237,6 +305,8 @@ func (p *Plugin) DialStream(ctx context.Context, target model.EndpointDesc) (con
 
 	if err := socks5Handshake(stream, cfg.Username, cfg.Password.Raw()); err != nil {
 		_ = stream.Close()
+		logger.Warn("outbound.socks5 handshake failed",
+			"proxy", cfg.Server, "remote", target.String(), "username", cfg.Username, "password", cfg.Password, "err", err)
 		return nil, model.EndpointDesc{}, model.EndpointDesc{}, err
 	}
 
@@ -248,6 +318,8 @@ func (p *Plugin) DialStream(ctx context.Context, target model.EndpointDesc) (con
 
 	if _, _, err := socks5Request(stream, 0x01, hostStr, port); err != nil {
 		_ = stream.Close()
+		logger.Debug("outbound.socks5 CONNECT failed",
+			"proxy", cfg.Server, "remote", target.String(), "err", err)
 		return nil, model.EndpointDesc{}, model.EndpointDesc{}, err
 	}
 
@@ -265,12 +337,14 @@ func (p *Plugin) DialStream(ctx context.Context, target model.EndpointDesc) (con
 	}
 	immediateRemote.Attributes["via_outbound"] = viaID
 
+	logger.Debug("outbound.socks5 CONNECT succeeded",
+		"local", localEP.String(), "remote", immediateRemote.String(), "proxy", cfg.Server)
 	return stream, localEP, immediateRemote, nil
 }
 
 // ListenPacket executes a SOCKS5 UDP ASSOCIATE and returns a PacketSocket wrapping the relay.
 func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.PacketSocket, error) {
-	cfg, viaID, host := p.snapshot()
+	cfg, viaID, host, logger := p.snapshot()
 	dialCtx := ctx
 	var cancel context.CancelFunc
 	if cfg.ConnectTimeout.AsDuration() > 0 {
@@ -280,6 +354,8 @@ func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.Packet
 
 	ctrlStream, _, serverRemote, err := dialUpstreamStream(dialCtx, host, cfg.Upstream, cfg.Server)
 	if err != nil {
+		logger.Warn("outbound.socks5 udp associate dial proxy failed",
+			"proxy", cfg.Server, "upstream", cfg.Upstream, "err", err)
 		return nil, err
 	}
 
@@ -289,12 +365,16 @@ func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.Packet
 
 	if err := socks5Handshake(ctrlStream, cfg.Username, cfg.Password.Raw()); err != nil {
 		_ = ctrlStream.Close()
+		logger.Warn("outbound.socks5 udp associate handshake failed",
+			"proxy", cfg.Server, "username", cfg.Username, "password", cfg.Password, "err", err)
 		return nil, err
 	}
 
 	bndHost, bndPort, err := socks5Request(ctrlStream, 0x03, "0.0.0.0", 0)
 	if err != nil {
 		_ = ctrlStream.Close()
+		logger.Warn("outbound.socks5 udp associate failed",
+			"proxy", cfg.Server, "err", err)
 		return nil, fmt.Errorf("socks5: udp associate not supported by server: %w", err)
 	}
 	_ = ctrlStream.SetDeadline(time.Time{})
@@ -314,6 +394,8 @@ func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.Packet
 	udpSock, err := listenUpstreamPacket(ctx, host, cfg.Upstream, bind)
 	if err != nil {
 		_ = ctrlStream.Close()
+		logger.Warn("outbound.socks5 udp associate local socket failed",
+			"proxy", cfg.Server, "local", bind, "err", err)
 		return nil, err
 	}
 
@@ -321,6 +403,8 @@ func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.Packet
 	if err != nil {
 		_ = udpSock.Close()
 		_ = ctrlStream.Close()
+		logger.Warn("outbound.socks5 resolve udp relay failed",
+			"proxy", cfg.Server, "remote", relayVal, "err", err)
 		return nil, fmt.Errorf("outbound.socks5: resolve udp relay %q: %w", relayVal, err)
 	}
 
@@ -336,8 +420,13 @@ func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.Packet
 		udp:       udpSock,
 		relayAddr: relayPacketAddr,
 		localEP:   localEP,
+		logger:    logger,
+		dropRL:    events.NewRateLimiter(events.DefaultRateLimitInterval),
 		readBuf:   make([]byte, 65535+300),
 	}
+
+	logger.Debug("outbound.socks5 udp associate ready",
+		"proxy", cfg.Server, "local", localEP.String())
 
 	// Keep TCP control connection open for the lifetime of the UDP socket.
 	// When the control connection closes, immediately tear down the UDP socket.
@@ -345,6 +434,13 @@ func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.Packet
 		var buf [32]byte
 		for {
 			if _, err := ctrlStream.Read(buf[:]); err != nil {
+				if !ps.closedByLocal.Load() {
+					logger.Warn("outbound.socks5 control connection closed; closing UDP socket",
+						"proxy", cfg.Server, "local", localEP.String(), "err", err)
+				} else {
+					logger.Debug("outbound.socks5 control monitor stopped",
+						"proxy", cfg.Server, "local", localEP.String())
+				}
 				_ = ps.Close()
 				return
 			}
@@ -584,10 +680,13 @@ type socks5PacketSocket struct {
 	udp       contract.PacketSocket
 	relayAddr contract.PacketAddr
 	localEP   model.EndpointDesc
+	logger    *slog.Logger
+	dropRL    *events.RateLimiter
 
-	readMu    sync.Mutex
-	readBuf   []byte
-	closeOnce sync.Once
+	readMu        sync.Mutex
+	readBuf       []byte
+	closedByLocal atomic.Bool
+	closeOnce     sync.Once
 }
 
 func (s *socks5PacketSocket) LocalEndpoint() model.EndpointDesc {
@@ -661,14 +760,26 @@ func (s *socks5PacketSocket) ReadFrom(p []byte) (int, contract.PacketAddr, error
 			return 0, nil, err
 		}
 		if n < 4 || s.readBuf[0] != 0x00 || s.readBuf[1] != 0x00 {
+			if emit, sup := s.dropRL.Allow(time.Now()); emit && s.logger != nil {
+				s.logger.Debug("outbound.socks5 dropped malformed UDP datagram",
+					"local", s.localEP.String(), "reason", "invalid_header", "suppressed", sup)
+			}
 			continue
 		}
 		if s.readBuf[2] != 0x00 {
 			// Drop fragmented SOCKS5 UDP datagrams per 05 §1.2.
+			if emit, sup := s.dropRL.Allow(time.Now()); emit && s.logger != nil {
+				s.logger.Debug("outbound.socks5 dropped fragmented UDP datagram",
+					"local", s.localEP.String(), "reason", "fragmented", "suppressed", sup)
+			}
 			continue
 		}
 		from, hdrLen, err := parseSOCKSAddrSlice(s.readBuf[3:n])
 		if err != nil {
+			if emit, sup := s.dropRL.Allow(time.Now()); emit && s.logger != nil {
+				s.logger.Debug("outbound.socks5 dropped UDP datagram with invalid address header",
+					"local", s.localEP.String(), "reason", "invalid_addr", "suppressed", sup, "err", err)
+			}
 			continue
 		}
 		payload := s.readBuf[3+hdrLen : n]
@@ -683,6 +794,7 @@ func (s *socks5PacketSocket) SetReadDeadline(t time.Time) error {
 
 func (s *socks5PacketSocket) Close() error {
 	var err error
+	s.closedByLocal.Store(true)
 	s.closeOnce.Do(func() {
 		err1 := s.udp.Close()
 		err2 := s.ctrl.Close()

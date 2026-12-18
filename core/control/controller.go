@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"path"
 	"sync"
@@ -141,6 +143,10 @@ func (c *Controller) OnSessionActive(ctx context.Context, sess ActiveSession) {
 		for {
 			env, err := sess.Control.RecvEnvelope(sessCtx)
 			if err != nil {
+				if sessCtx.Err() == nil && !errors.Is(err, io.EOF) && !errors.Is(err, contract.ErrClosed) {
+					c.logger.Debug("control: recv loop exited",
+						"peer", sess.Peer.NodeID, "session_id", sess.SessionID.String(), "err", err)
+				}
 				return
 			}
 			c.HandleInboundEnvelope(sessCtx, sess, env)
@@ -190,6 +196,8 @@ func (c *Controller) HandleInboundEnvelope(ctx context.Context, sess ActiveSessi
 			c.logger.Debug("control: invalid going_away", "peer", sess.Peer.NodeID, "err", err)
 			return
 		}
+		c.logger.Warn("control: received going_away",
+			"peer", sess.Peer.NodeID, "session_id", sess.SessionID.String(), "reason", p.Reason)
 		c.host.CloseSessionGoingAway(sess.Peer.NodeID, sess.SessionID, p.Reason)
 
 	default:
@@ -274,7 +282,15 @@ func (c *Controller) sendInitialSync(ctx context.Context, sess ActiveSession) {
 		}
 	}
 	if len(candUpserts) > 0 {
-		c.sendPayload(ctx, sess.Control, TypeCandidateSync, CandidateSyncPayload{Upserts: candUpserts})
+		if err := c.sendPayload(ctx, sess.Peer.NodeID, sess.Control, TypeCandidateSync, CandidateSyncPayload{Upserts: candUpserts}); err != nil {
+			if ctx.Err() == nil && !errors.Is(err, contract.ErrClosed) {
+				c.logger.Warn("control: initial candidate_sync failed",
+					"peer", sess.Peer.NodeID, "session_id", sess.SessionID.String(), "count", len(candUpserts), "err", err)
+			}
+		} else {
+			c.logger.Debug("control: sent initial candidate_sync",
+				"peer", sess.Peer.NodeID, "session_id", sess.SessionID.String(), "count", len(candUpserts))
+		}
 	}
 
 	// Services: local + owner-originated remote services (when acting as anchor, filtered by PublishServices).
@@ -301,7 +317,15 @@ func (c *Controller) sendInitialSync(ctx context.Context, sess ActiveSession) {
 		}
 	}
 	if len(svcUpserts) > 0 {
-		c.sendPayload(ctx, sess.Control, TypeServiceSync, ServiceSyncPayload{Upserts: svcUpserts})
+		if err := c.sendPayload(ctx, sess.Peer.NodeID, sess.Control, TypeServiceSync, ServiceSyncPayload{Upserts: svcUpserts}); err != nil {
+			if ctx.Err() == nil && !errors.Is(err, contract.ErrClosed) {
+				c.logger.Warn("control: initial service_sync failed",
+					"peer", sess.Peer.NodeID, "session_id", sess.SessionID.String(), "count", len(svcUpserts), "err", err)
+			}
+		} else {
+			c.logger.Debug("control: sent initial service_sync",
+				"peer", sess.Peer.NodeID, "session_id", sess.SessionID.String(), "count", len(svcUpserts))
+		}
 	}
 }
 
@@ -318,7 +342,7 @@ func (c *Controller) SyncLocalCandidateUpsert(cand model.Candidate) {
 		if !candidateEligibleForPeer(cand, grants.IsAnchor) {
 			continue
 		}
-		c.sendPayload(c.baseCtx, sess.Control, TypeCandidateSync, CandidateSyncPayload{
+		_ = c.sendPayload(c.baseCtx, sess.Peer.NodeID, sess.Control, TypeCandidateSync, CandidateSyncPayload{
 			Upserts: []model.Candidate{cand},
 		})
 	}
@@ -333,7 +357,7 @@ func (c *Controller) SyncLocalCandidateWithdraw(candidateID string) {
 		if sess.Control == nil {
 			continue
 		}
-		c.sendPayload(c.baseCtx, sess.Control, TypeCandidateSync, CandidateSyncPayload{
+		_ = c.sendPayload(c.baseCtx, sess.Peer.NodeID, sess.Control, TypeCandidateSync, CandidateSyncPayload{
 			WithdrawIDs: []string{candidateID},
 		})
 	}
@@ -348,7 +372,7 @@ func (c *Controller) SyncLocalServiceUpsert(desc model.ServiceDescriptor) {
 		if sess.Control == nil {
 			continue
 		}
-		c.sendPayload(c.baseCtx, sess.Control, TypeServiceSync, ServiceSyncPayload{
+		_ = c.sendPayload(c.baseCtx, sess.Peer.NodeID, sess.Control, TypeServiceSync, ServiceSyncPayload{
 			Upserts: []model.ServiceDescriptor{desc},
 		})
 	}
@@ -366,7 +390,7 @@ func (c *Controller) SyncLocalServiceWithdraw(owner model.NodeID, id model.Servi
 		if sess.Control == nil {
 			continue
 		}
-		c.sendPayload(c.baseCtx, sess.Control, TypeServiceSync, ServiceSyncPayload{
+		_ = c.sendPayload(c.baseCtx, sess.Peer.NodeID, sess.Control, TypeServiceSync, ServiceSyncPayload{
 			Withdraw: []ServiceWithdraw{{OwnerNode: owner, ServiceID: id}},
 		})
 	}
@@ -386,8 +410,8 @@ func (c *Controller) handleCandidateSync(sess ActiveSession, p CandidateSyncPayl
 		}
 		if !grants.IsAnchor {
 			if cand.TargetNode != sess.Peer.NodeID {
-				c.logger.Debug("control: rejected candidate_sync from non-anchor for third-party target",
-					"peer", sess.Peer.NodeID, "target", cand.TargetNode, "candidate_id", cand.ID)
+				c.logger.Warn("control: rejected candidate_sync from non-anchor for third-party target",
+					"peer", sess.Peer.NodeID, "target", cand.TargetNode, "candidate_id", cand.ID, "reason", "unauthorized")
 				continue
 			}
 			c.host.UpsertRemoteCandidate(sess.Peer.NodeID, sess.SessionID, cand)
@@ -429,7 +453,7 @@ func (c *Controller) handleCandidateSync(sess ActiveSession, p CandidateSyncPayl
 		if len(outUpserts) == 0 && len(relayWithdraws) == 0 {
 			continue
 		}
-		c.sendPayload(c.baseCtx, other.Control, TypeCandidateSync, CandidateSyncPayload{
+		_ = c.sendPayload(c.baseCtx, other.Peer.NodeID, other.Control, TypeCandidateSync, CandidateSyncPayload{
 			Upserts:     outUpserts,
 			WithdrawIDs: relayWithdraws,
 		})
@@ -450,13 +474,13 @@ func (c *Controller) handleServiceSync(sess ActiveSession, p ServiceSyncPayload)
 		}
 		if !grants.IsAnchor {
 			if desc.OwnerNode != sess.Peer.NodeID {
-				c.logger.Debug("control: rejected service_sync from non-anchor for third-party owner",
-					"peer", sess.Peer.NodeID, "owner", desc.OwnerNode, "service_id", desc.ServiceID)
+				c.logger.Warn("control: rejected service_sync from non-anchor for third-party owner",
+					"peer", sess.Peer.NodeID, "owner", desc.OwnerNode, "service_id", desc.ServiceID, "reason", "unauthorized")
 				continue
 			}
 			if !MatchesPublishServices(desc.ServiceID, grants.PublishServices) {
-				c.logger.Debug("control: rejected unauthorized service_sync",
-					"peer", sess.Peer.NodeID, "service_id", desc.ServiceID, "allowed", grants.PublishServices)
+				c.logger.Warn("control: rejected unauthorized service_sync",
+					"peer", sess.Peer.NodeID, "service_id", desc.ServiceID, "allowed", grants.PublishServices, "reason", "unauthorized")
 				continue
 			}
 			c.host.UpsertRemoteService(sess.Peer.NodeID, sess.SessionID, desc)
@@ -474,6 +498,8 @@ func (c *Controller) handleServiceSync(sess ActiveSession, p ServiceSyncPayload)
 		}
 		if !grants.IsAnchor {
 			if w.OwnerNode != sess.Peer.NodeID {
+				c.logger.Warn("control: rejected service_sync withdraw from non-anchor for third-party owner",
+					"peer", sess.Peer.NodeID, "owner", w.OwnerNode, "service_id", w.ServiceID, "reason", "unauthorized")
 				continue
 			}
 			if _, ok := c.host.RemoveRemoteService(sess.Peer.NodeID, sess.SessionID, w.OwnerNode, w.ServiceID); ok && actingAsAnchor {
@@ -507,7 +533,7 @@ func (c *Controller) handleServiceSync(sess ActiveSession, p ServiceSyncPayload)
 		if len(outUpserts) == 0 && len(outWithdraws) == 0 {
 			continue
 		}
-		c.sendPayload(c.baseCtx, other.Control, TypeServiceSync, ServiceSyncPayload{
+		_ = c.sendPayload(c.baseCtx, other.Peer.NodeID, other.Control, TypeServiceSync, ServiceSyncPayload{
 			Upserts:  outUpserts,
 			Withdraw: outWithdraws,
 		})
@@ -517,6 +543,8 @@ func (c *Controller) handleServiceSync(sess ActiveSession, p ServiceSyncPayload)
 func (c *Controller) handleSignal(ctx context.Context, sess ActiveSession, p SignalPayload) {
 	data, err := base64.StdEncoding.DecodeString(p.DataB64)
 	if err != nil {
+		c.logger.Debug("control: invalid signal base64 payload",
+			"peer", sess.Peer.NodeID, "namespace", p.Namespace, "err", err)
 		return
 	}
 	grants := c.peerGrants(sess.Peer)
@@ -524,8 +552,8 @@ func (c *Controller) handleSignal(ctx context.Context, sess ActiveSession, p Sig
 
 	if p.To == localID {
 		if !grants.IsAnchor && p.From != sess.Peer.NodeID {
-			c.logger.Debug("control: rejected spoofed signal from non-anchor",
-				"peer", sess.Peer.NodeID, "claimed_from", p.From, "namespace", p.Namespace)
+			c.logger.Warn("control: rejected spoofed signal from non-anchor",
+				"peer", sess.Peer.NodeID, "claimed_from", p.From, "namespace", p.Namespace, "reason", "spoofed_from")
 			return
 		}
 		c.enqueueSignal(ctx, contract.SignalMessage{
@@ -539,10 +567,14 @@ func (c *Controller) handleSignal(ctx context.Context, sess ActiveSession, p Sig
 
 	// Relay forward once if ttl > 1 and active direct session to target exists (04 §5.3).
 	if p.TTL <= 1 || p.To == "" {
+		c.logger.Debug("control: dropped signal without remaining ttl or target",
+			"peer", sess.Peer.NodeID, "target", p.To, "namespace", p.Namespace, "ttl", p.TTL, "reason", "ttl_exhausted")
 		return
 	}
 	dst, ok := c.host.GetActiveSession(p.To)
 	if !ok || dst.Control == nil {
+		c.logger.Debug("control: dropped signal for unreachable target",
+			"peer", sess.Peer.NodeID, "target", p.To, "namespace", p.Namespace, "reason", "no_session")
 		return
 	}
 	fwd := SignalPayload{
@@ -552,7 +584,9 @@ func (c *Controller) handleSignal(ctx context.Context, sess ActiveSession, p Sig
 		DataB64:   p.DataB64,
 		TTL:       p.TTL - 1,
 	}
-	c.sendPayload(c.baseCtx, dst.Control, TypeSignal, fwd)
+	c.logger.Debug("control: forwarding signal",
+		"peer", sess.Peer.NodeID, "target", p.To, "namespace", p.Namespace, "ttl", fwd.TTL)
+	_ = c.sendPayload(c.baseCtx, dst.Peer.NodeID, dst.Control, TypeSignal, fwd)
 }
 
 func (c *Controller) enqueueSignal(ctx context.Context, msg contract.SignalMessage) {
@@ -573,18 +607,25 @@ func (c *Controller) enqueueSignal(ctx context.Context, msg contract.SignalMessa
 	}
 }
 
-func (c *Controller) sendPayload(ctx context.Context, ch contract.Channel, typ string, payload any) {
+func (c *Controller) sendPayload(ctx context.Context, peer model.NodeID, ch contract.Channel, typ string, payload any) error {
 	if ch == nil {
-		return
+		return contract.ErrClosed
 	}
 	env, err := EncodeEnvelope(typ, payload)
 	if err != nil {
-		return
+		c.logger.Warn("control: failed to encode envelope", "peer", peer, "type", typ, "err", err)
+		return err
 	}
 	if ctx == nil {
 		ctx = c.baseCtx
 	}
 	sCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
-	_ = ch.SendEnvelope(sCtx, env)
+	if err := ch.SendEnvelope(sCtx, env); err != nil {
+		if ctx.Err() == nil && !errors.Is(err, contract.ErrClosed) {
+			c.logger.Debug("control: send envelope failed", "peer", peer, "type", typ, "err", err)
+		}
+		return err
+	}
+	return nil
 }

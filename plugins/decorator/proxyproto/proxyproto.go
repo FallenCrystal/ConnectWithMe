@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,14 +88,16 @@ func (c *Config) Validate() error {
 
 // Plugin implements contract.LinkDecoratorPlugin for HAProxy PROXY v1/v2.
 type Plugin struct {
-	mu  sync.RWMutex
-	cfg Config
+	mu     sync.RWMutex
+	cfg    Config
+	logger *slog.Logger
 }
 
 // New creates a new decorator.proxy_protocol instance.
 func New() *Plugin {
 	return &Plugin{
-		cfg: *defaultConfig(),
+		cfg:    *defaultConfig(),
+		logger: slog.Default(),
 	}
 }
 
@@ -101,8 +105,7 @@ func (p *Plugin) Type() string {
 	return PluginType
 }
 
-// Provision stores and validates configuration.
-func (p *Plugin) Provision(_ contract.ProvisionContext, rawCfg any) error {
+func parseAndValidateConfig(rawCfg any) (Config, error) {
 	var cfg Config
 	switch v := rawCfg.(type) {
 	case nil:
@@ -116,18 +119,56 @@ func (p *Plugin) Provision(_ contract.ProvisionContext, rawCfg any) error {
 	case Config:
 		cfg = v
 	default:
-		return fmt.Errorf("decorator.proxy_protocol: unexpected config type %T", rawCfg)
+		return Config{}, fmt.Errorf("decorator.proxy_protocol: unexpected config type %T", rawCfg)
 	}
 	if cfg.UntrustedAction == "" {
 		cfg.UntrustedAction = ActionReject
 	}
+	cfg.TrustedCIDRs = slices.Clone(cfg.TrustedCIDRs)
 	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Provision stores and validates configuration.
+func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, err := parseAndValidateConfig(rawCfg)
+	if err != nil {
 		return err
 	}
 
 	p.mu.Lock()
 	p.cfg = cfg
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
 	p.mu.Unlock()
+	return nil
+}
+
+// Reload atomically validates and applies updated PROXY protocol decorator settings.
+func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, err := parseAndValidateConfig(rawCfg)
+	if err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	p.cfg = cfg
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
+	logger := p.logger
+	p.mu.Unlock()
+
+	if logger != nil {
+		logger.Info("decorator.proxy_protocol reloaded",
+			"trusted_cidrs_count", len(cfg.TrustedCIDRs),
+			"untrusted_action", cfg.UntrustedAction,
+			"require_header", cfg.RequireHeader,
+		)
+	}
 	return nil
 }
 
@@ -149,13 +190,23 @@ func (p *Plugin) Decorate(ctx context.Context, link contract.RawLink) (contract.
 
 	p.mu.RLock()
 	cfg := p.cfg
+	logger := p.logger
 	p.mu.RUnlock()
+	if logger == nil {
+		logger = slog.Default()
+	}
 
-	remoteAddr, ok := link.Meta().EffectiveRemote().TryAddr()
+	effRemote := link.Meta().EffectiveRemote()
+	immRemote := link.Meta().ImmediateRemote()
+	remoteAddr, ok := effRemote.TryAddr()
 	if !ok || !cidrsContains(cfg.TrustedCIDRs, remoteAddr) {
 		if cfg.UntrustedAction == ActionIgnore {
+			logger.Warn("decorator.proxy_protocol ignored untrusted proxy source",
+				"remote", effRemote.String(), "immediate_remote", immRemote.String(), "reason", "untrusted_source")
 			return link, nil
 		}
+		logger.Warn("decorator.proxy_protocol rejected untrusted proxy source",
+			"remote", effRemote.String(), "immediate_remote", immRemote.String(), "reason", "untrusted_source")
 		return nil, contract.ErrUntrustedProxySource
 	}
 
@@ -179,33 +230,53 @@ func (p *Plugin) Decorate(ctx context.Context, link contract.RawLink) (contract.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
+		logger.Warn("decorator.proxy_protocol sniff header failed",
+			"remote", effRemote.String(), "immediate_remote", immRemote.String(), "err", err)
 		return nil, fmt.Errorf("decorator.proxy_protocol: sniff header: %w", err)
 	}
 
 	switch kind {
 	case proxyKindNone:
 		if cfg.RequireHeader {
+			logger.Warn("decorator.proxy_protocol missing required PROXY header from trusted hop",
+				"remote", effRemote.String(), "immediate_remote", immRemote.String(), "reason", "missing_header")
 			return nil, errors.New("decorator.proxy_protocol: missing PROXY header from trusted hop")
 		}
+		logger.Debug("decorator.proxy_protocol no PROXY header present; passing through",
+			"remote", effRemote.String(), "immediate_remote", immRemote.String())
 		return wrapLink(link, br, stream), nil
 
 	case proxyKindV1:
 		obs, hasObs, err := parseV1(br, link.Meta().ImmediateRemote().Transport)
 		if err != nil {
+			logger.Warn("decorator.proxy_protocol invalid PROXY v1 header",
+				"remote", effRemote.String(), "immediate_remote", immRemote.String(), "err", err)
 			return nil, err
 		}
 		if hasObs {
 			link.Meta().AppendObservation(obs)
+			logger.Debug("decorator.proxy_protocol verified source endpoint",
+				"version", "v1", "remote", obs.Endpoint.String(), "immediate_remote", immRemote.String())
+		} else {
+			logger.Debug("decorator.proxy_protocol non-routable PROXY v1 header",
+				"version", "v1", "remote", effRemote.String())
 		}
 		return wrapLink(link, br, stream), nil
 
 	case proxyKindV2:
 		obs, hasObs, err := parseV2(br, link.Meta().ImmediateRemote().Transport)
 		if err != nil {
+			logger.Warn("decorator.proxy_protocol invalid PROXY v2 header",
+				"remote", effRemote.String(), "immediate_remote", immRemote.String(), "err", err)
 			return nil, err
 		}
 		if hasObs {
 			link.Meta().AppendObservation(obs)
+			logger.Debug("decorator.proxy_protocol verified source endpoint",
+				"version", "v2", "remote", obs.Endpoint.String(), "immediate_remote", immRemote.String())
+		} else {
+			logger.Debug("decorator.proxy_protocol non-routable PROXY v2 header",
+				"version", "v2", "remote", effRemote.String())
 		}
 		return wrapLink(link, br, stream), nil
 

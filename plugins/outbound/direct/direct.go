@@ -76,8 +76,7 @@ func (p *Plugin) Type() string {
 	return PluginType
 }
 
-// Provision configures outbound.direct.
-func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+func parseAndValidateConfig(rawCfg any) (Config, netip.Addr, error) {
 	var cfg Config
 	switch v := rawCfg.(type) {
 	case nil:
@@ -91,18 +90,27 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	case Config:
 		cfg = v
 	default:
-		return fmt.Errorf("outbound.direct: unexpected config type %T", rawCfg)
+		return Config{}, netip.Addr{}, fmt.Errorf("outbound.direct: unexpected config type %T", rawCfg)
 	}
 	if cfg.SocketBuffer == 0 {
 		cfg.SocketBuffer = defaultSocketBuffer
 	}
 	if err := cfg.Validate(); err != nil {
-		return err
+		return Config{}, netip.Addr{}, err
 	}
 
 	var bindIP netip.Addr
 	if cfg.LocalBindIP != "" {
 		bindIP = netip.MustParseAddr(cfg.LocalBindIP)
+	}
+	return cfg, bindIP, nil
+}
+
+// Provision configures outbound.direct.
+func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, bindIP, err := parseAndValidateConfig(rawCfg)
+	if err != nil {
+		return err
 	}
 
 	p.mu.Lock()
@@ -115,6 +123,28 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	return nil
 }
 
+// Reload atomically validates and applies updated outbound.direct settings for subsequent dials and sockets.
+func (p *Plugin) Reload(ctx contract.ProvisionContext, rawCfg any) error {
+	cfg, bindIP, err := parseAndValidateConfig(rawCfg)
+	if err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	p.cfg = cfg
+	p.localBindIP = bindIP
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
+	logger := p.logger
+	p.mu.Unlock()
+
+	if logger != nil {
+		logger.Info("outbound.direct reloaded", "local_bind_ip", cfg.LocalBindIP, "socket_buffer", cfg.SocketBuffer.String())
+	}
+	return nil
+}
+
 // DialStream dials a direct TCP stream to target (Kind ip or hostport).
 func (p *Plugin) DialStream(ctx context.Context, target model.EndpointDesc) (contract.RawStream, model.EndpointDesc, model.EndpointDesc, error) {
 	if target.Kind != model.EndpointKindIP && target.Kind != model.EndpointKindHostPort {
@@ -123,6 +153,7 @@ func (p *Plugin) DialStream(ctx context.Context, target model.EndpointDesc) (con
 
 	p.mu.RLock()
 	bindIP := p.localBindIP
+	logger := p.logger
 	p.mu.RUnlock()
 
 	var dialer net.Dialer
@@ -132,6 +163,9 @@ func (p *Plugin) DialStream(ctx context.Context, target model.EndpointDesc) (con
 
 	conn, err := dialer.DialContext(ctx, "tcp", target.Value)
 	if err != nil {
+		if logger != nil {
+			logger.Debug("outbound.direct dial stream failed", "remote", target.String(), "err", err)
+		}
 		return nil, model.EndpointDesc{}, model.EndpointDesc{}, err
 	}
 
@@ -144,6 +178,9 @@ func (p *Plugin) DialStream(ctx context.Context, target model.EndpointDesc) (con
 		Kind:      model.EndpointKindIP,
 		Value:     conn.RemoteAddr().String(),
 		Transport: "tcp",
+	}
+	if logger != nil {
+		logger.Debug("outbound.direct dialed stream", "local", localEP.String(), "immediate_remote", remoteEP.String(), "remote", target.String())
 	}
 	return conn, localEP, remoteEP, nil
 }
@@ -170,10 +207,16 @@ func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.Packet
 
 	udpAddr, err := net.ResolveUDPAddr("udp", bind)
 	if err != nil {
+		if logger != nil {
+			logger.Debug("outbound.direct resolve udp bind failed", "local", bind, "err", err)
+		}
 		return nil, fmt.Errorf("outbound.direct: resolve udp bind %q: %w", bind, err)
 	}
 	conn, err := net.ListenUDP("udp", udpAddr)
 	if err != nil {
+		if logger != nil {
+			logger.Debug("outbound.direct listen udp failed", "local", bind, "err", err)
+		}
 		return nil, fmt.Errorf("outbound.direct: listen udp %q: %w", bind, err)
 	}
 
@@ -188,9 +231,13 @@ func (p *Plugin) ListenPacket(ctx context.Context, bind string) (contract.Packet
 	}
 
 	localAP := addrPortFromNetAddr(conn.LocalAddr())
+	localEP := model.EndpointDesc{Kind: model.EndpointKindIP, Value: localAP.String(), Transport: "udp"}
+	if logger != nil {
+		logger.Debug("outbound.direct listening udp packet socket", "local", localEP.String())
+	}
 	return &udpPacketSocket{
 		conn:    conn,
-		localEP: model.EndpointDesc{Kind: model.EndpointKindIP, Value: localAP.String(), Transport: "udp"},
+		localEP: localEP,
 	}, nil
 }
 

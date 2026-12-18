@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 
@@ -40,14 +41,16 @@ var (
 
 // Plugin implements codec.frame_delimiter (05 §7.2).
 type Plugin struct {
-	mu  sync.RWMutex
-	cfg Config
+	mu     sync.RWMutex
+	cfg    Config
+	logger *slog.Logger
 }
 
 // New creates an unprovisioned codec.frame_delimiter plugin instance.
 func New() *Plugin {
 	return &Plugin{
-		cfg: *NewConfig(),
+		cfg:    *NewConfig(),
+		logger: slog.Default(),
 	}
 }
 
@@ -57,7 +60,7 @@ func (p *Plugin) Type() string {
 }
 
 // Provision validates and applies cfg.
-func (p *Plugin) Provision(_ contract.ProvisionContext, rawCfg any) error {
+func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	var cfg Config
 	switch v := rawCfg.(type) {
 	case nil:
@@ -79,6 +82,9 @@ func (p *Plugin) Provision(_ contract.ProvisionContext, rawCfg any) error {
 
 	p.mu.Lock()
 	p.cfg = cfg
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
 	p.mu.Unlock()
 	return nil
 }
@@ -103,9 +109,13 @@ func (p *Plugin) WrapChannel(_ context.Context, inner contract.Channel, side con
 
 	p.mu.RLock()
 	cfg := p.cfg
+	logger := p.logger
 	p.mu.RUnlock()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	if logger == nil {
+		logger = slog.Default()
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -113,6 +123,7 @@ func (p *Plugin) WrapChannel(_ context.Context, inner contract.Channel, side con
 		inner:  inner,
 		cfg:    cfg,
 		side:   side,
+		logger: logger,
 		ctx:    ctx,
 		cancel: cancel,
 	}, nil
@@ -122,6 +133,7 @@ type delimitedChannel struct {
 	inner  contract.Channel
 	cfg    Config
 	side   contract.CodecSide
+	logger *slog.Logger
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -237,6 +249,12 @@ func (s *delimitedStream) Read(p []byte) (int, error) {
 		if env.Payload != nil {
 			env.Payload.Release()
 		}
+		if s.ch.logger != nil {
+			s.ch.logger.Warn("codec.frame_delimiter frame exceeds limit; resetting channel",
+				"channel_id", s.ch.ID(), "peer", s.ch.Peer().NodeID, "direction", "read",
+				"framing", s.ch.cfg.ExternalFraming, "frame_bytes", frameLen, "max_frame_bytes", s.ch.cfg.MaxFrameBytes,
+				"code", resetCodeFrameTooLarge, "reason", "frame_too_large")
+		}
 		_ = s.ch.inner.Reset(resetCodeFrameTooLarge)
 		return 0, contract.ErrFrameTooLarge
 	}
@@ -305,6 +323,12 @@ func (s *delimitedStream) Write(p []byte) (int, error) {
 			idx := bytes.IndexByte(avail, '\n')
 			if idx < 0 {
 				if len(avail) > s.ch.cfg.MaxFrameBytes {
+					if s.ch.logger != nil {
+						s.ch.logger.Warn("codec.frame_delimiter frame exceeds limit; resetting channel",
+							"channel_id", s.ch.ID(), "peer", s.ch.Peer().NodeID, "direction", "write",
+							"framing", s.ch.cfg.ExternalFraming, "frame_bytes", len(avail), "max_frame_bytes", s.ch.cfg.MaxFrameBytes,
+							"code", resetCodeFrameTooLarge, "reason", "frame_too_large")
+					}
 					s.discardWriteBufLocked()
 					_ = s.ch.inner.Reset(resetCodeFrameTooLarge)
 					return 0, contract.ErrFrameTooLarge
@@ -313,6 +337,12 @@ func (s *delimitedStream) Write(p []byte) (int, error) {
 				return len(p), nil
 			}
 			if idx > s.ch.cfg.MaxFrameBytes {
+				if s.ch.logger != nil {
+					s.ch.logger.Warn("codec.frame_delimiter frame exceeds limit; resetting channel",
+						"channel_id", s.ch.ID(), "peer", s.ch.Peer().NodeID, "direction", "write",
+						"framing", s.ch.cfg.ExternalFraming, "frame_bytes", idx, "max_frame_bytes", s.ch.cfg.MaxFrameBytes,
+						"code", resetCodeFrameTooLarge, "reason", "frame_too_large")
+				}
 				s.discardWriteBufLocked()
 				_ = s.ch.inner.Reset(resetCodeFrameTooLarge)
 				return 0, contract.ErrFrameTooLarge
@@ -327,6 +357,12 @@ func (s *delimitedStream) Write(p []byte) (int, error) {
 			}
 			frameLen := int(binary.BigEndian.Uint16(avail[:2]))
 			if frameLen > s.ch.cfg.MaxFrameBytes {
+				if s.ch.logger != nil {
+					s.ch.logger.Warn("codec.frame_delimiter frame exceeds limit; resetting channel",
+						"channel_id", s.ch.ID(), "peer", s.ch.Peer().NodeID, "direction", "write",
+						"framing", s.ch.cfg.ExternalFraming, "frame_bytes", frameLen, "max_frame_bytes", s.ch.cfg.MaxFrameBytes,
+						"code", resetCodeFrameTooLarge, "reason", "frame_too_large")
+				}
 				s.discardWriteBufLocked()
 				_ = s.ch.inner.Reset(resetCodeFrameTooLarge)
 				return 0, contract.ErrFrameTooLarge
@@ -345,6 +381,12 @@ func (s *delimitedStream) Write(p []byte) (int, error) {
 			}
 			rawLen := binary.BigEndian.Uint32(avail[:4])
 			if uint64(rawLen) > uint64(s.ch.cfg.MaxFrameBytes) {
+				if s.ch.logger != nil {
+					s.ch.logger.Warn("codec.frame_delimiter frame exceeds limit; resetting channel",
+						"channel_id", s.ch.ID(), "peer", s.ch.Peer().NodeID, "direction", "write",
+						"framing", s.ch.cfg.ExternalFraming, "frame_bytes", rawLen, "max_frame_bytes", s.ch.cfg.MaxFrameBytes,
+						"code", resetCodeFrameTooLarge, "reason", "frame_too_large")
+				}
 				s.discardWriteBufLocked()
 				_ = s.ch.inner.Reset(resetCodeFrameTooLarge)
 				return 0, contract.ErrFrameTooLarge
@@ -404,12 +446,18 @@ func (s *delimitedStream) CloseWrite() error {
 		return nil
 	}
 	s.writeClosed = true
-	hasPartial := s.writeOff < len(s.writeBuf)
+	trailing := len(s.writeBuf) - s.writeOff
+	hasPartial := trailing > 0
 	s.writeBuf = nil
 	s.writeOff = 0
 	s.writeMu.Unlock()
 
 	if hasPartial {
+		if s.ch.logger != nil {
+			s.ch.logger.Warn("codec.frame_delimiter unframed trailing bytes on CloseWrite; resetting channel",
+				"channel_id", s.ch.ID(), "peer", s.ch.Peer().NodeID, "framing", s.ch.cfg.ExternalFraming,
+				"trailing_bytes", trailing, "code", resetCodeProtoError, "reason", "truncated_frame")
+		}
 		_ = s.ch.inner.Reset(resetCodeProtoError)
 		return errors.New("codec.frame_delimiter: unframed trailing bytes on CloseWrite")
 	}

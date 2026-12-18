@@ -25,6 +25,7 @@ type ImportPlugin struct {
 	listenOnce sync.Once
 	listenErr  error
 	ln         net.Listener
+	announced  bool
 
 	runCtx context.Context
 	cancel context.CancelFunc
@@ -219,6 +220,7 @@ func (p *ImportPlugin) ensureListening() error {
 			return
 		}
 		p.ln = ln
+		p.announced = true
 		p.wg.Add(1)
 		p.mu.Unlock()
 
@@ -229,9 +231,17 @@ func (p *ImportPlugin) ensureListening() error {
 				Value:     addrStr,
 				Transport: "tcp",
 			})
+			p.mu.Lock()
+			stoppedNow := p.stopped
+			p.mu.Unlock()
+			if stoppedNow {
+				if revoker, ok := h.(interface{ RevokeLocalEndpoint(string) }); ok {
+					revoker.RevokeLocalEndpoint("listen")
+				}
+			}
 		}
 		if logger != nil {
-			logger.Info("tcp_import listening", "service_id", cfg.ServiceID, "listen", addrStr)
+			logger.Info("tcp_import listening", "service_id", cfg.ServiceID, "local", addrStr)
 		}
 
 		go p.acceptLoop(runCtx, ln)
@@ -241,9 +251,18 @@ func (p *ImportPlugin) ensureListening() error {
 
 func (p *ImportPlugin) acceptLoop(ctx context.Context, ln net.Listener) {
 	defer p.wg.Done()
+	localAddr := ln.Addr().String()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			p.mu.Lock()
+			stopped := p.stopped
+			logger := p.logger
+			serviceID := p.cfg.ServiceID
+			p.mu.Unlock()
+			if !stopped && ctx.Err() == nil && logger != nil {
+				logger.Warn("service.tcp_import accept failed", "service_id", serviceID, "local", localAddr, "err", err)
+			}
 			return
 		}
 		p.wg.Add(1)
@@ -278,7 +297,8 @@ func (p *ImportPlugin) handleConn(ctx context.Context, conn net.Conn) {
 	})
 	if err != nil {
 		if logger != nil {
-			logger.Debug("tcp_import OpenServiceChannel failed", "service_id", cfg.ServiceID, "err", err)
+			logger.Debug("tcp_import OpenServiceChannel failed",
+				"service_id", cfg.ServiceID, "remote", conn.RemoteAddr().String(), "err", err)
 		}
 		_ = conn.Close()
 		return
@@ -303,18 +323,27 @@ func (p *ImportPlugin) handleConn(ctx context.Context, conn net.Conn) {
 		p.connsMu.Lock()
 		delete(p.active, id)
 		p.connsMu.Unlock()
+		if logger != nil {
+			logger.Debug("service.tcp_import session closed",
+				"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "remote", conn.RemoteAddr().String())
+		}
 	}()
 
 	stream, err := ch.AsStream()
 	if err != nil {
 		if logger != nil {
-			logger.Warn("tcp_import AsStream failed", "service_id", cfg.ServiceID, "err", err)
+			logger.Warn("tcp_import AsStream failed",
+				"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "err", err)
 		}
 		_ = ch.Reset(resetCodeInternal)
 		_ = conn.Close()
 		return
 	}
 
+	if logger != nil {
+		logger.Debug("service.tcp_import opened service channel",
+			"service_id", cfg.ServiceID, "channel_id", ch.ID(), "peer", ch.Peer().NodeID, "remote", conn.RemoteAddr().String())
+	}
 	relayBidirectional(stream, conn)
 }
 
@@ -337,6 +366,11 @@ func (p *ImportPlugin) Stop(ctx context.Context) error {
 	p.stopped = true
 	ln := p.ln
 	p.ln = nil
+	announced := p.announced
+	p.announced = false
+	h := p.host
+	logger := p.logger
+	serviceID := p.cfg.ServiceID
 	unsub := p.unsub
 	p.unsub = nil
 	cancel := p.cancel
@@ -352,6 +386,14 @@ func (p *ImportPlugin) Stop(ctx context.Context) error {
 	if ln != nil {
 		_ = ln.Close()
 	}
+	if h != nil && (announced || ln != nil) {
+		if revoker, ok := h.(interface{ RevokeLocalEndpoint(string) }); ok {
+			revoker.RevokeLocalEndpoint("listen")
+			if logger != nil {
+				logger.Debug("service.tcp_import revoked local endpoint", "service_id", serviceID, "name", "listen")
+			}
+		}
+	}
 
 	p.connsMu.Lock()
 	relays := make([]activeRelay, 0, len(p.active))
@@ -363,6 +405,10 @@ func (p *ImportPlugin) Stop(ctx context.Context) error {
 	for _, r := range relays {
 		_ = r.conn.Close()
 		_ = r.ch.Close()
+	}
+
+	if logger != nil {
+		logger.Info("service.tcp_import stopped", "service_id", serviceID, "closed_sessions", len(relays))
 	}
 
 	done := make(chan struct{})

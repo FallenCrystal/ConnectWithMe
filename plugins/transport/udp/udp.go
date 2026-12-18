@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/netip"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"ConnectWithMe/core/contract"
+	"ConnectWithMe/core/events"
 	"ConnectWithMe/core/model"
 	"ConnectWithMe/core/registry"
 	"ConnectWithMe/core/schema"
@@ -185,6 +187,8 @@ type Plugin struct {
 	cfg        ListenerConfig
 	instanceID string
 	host       contract.NetworkHost
+	logger     *slog.Logger
+	hostLogger *slog.Logger
 
 	listening bool
 	table     *demuxTable
@@ -199,14 +203,42 @@ func New() *Plugin {
 	}
 }
 
+func safeHostLogger(h contract.NetworkHost) (l *slog.Logger) {
+	if h == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			l = nil
+		}
+	}()
+	return h.Logger()
+}
+
+func (p *Plugin) getLogger() *slog.Logger {
+	p.mu.RLock()
+	l := p.logger
+	hl := p.hostLogger
+	p.mu.RUnlock()
+	if l != nil {
+		return l
+	}
+	if hl != nil {
+		return hl
+	}
+	return slog.Default()
+}
+
 func (p *Plugin) Type() string {
 	return PluginType
 }
 
 // BindNetworkHost binds the runtime NetworkHost.
 func (p *Plugin) BindNetworkHost(h contract.NetworkHost) {
+	hl := safeHostLogger(h)
 	p.mu.Lock()
 	p.host = h
+	p.hostLogger = hl
 	p.mu.Unlock()
 }
 
@@ -241,6 +273,9 @@ func (p *Plugin) Provision(ctx contract.ProvisionContext, rawCfg any) error {
 	p.mu.Lock()
 	p.cfg = cfg
 	p.instanceID = ctx.InstanceID
+	if ctx.Logger != nil {
+		p.logger = ctx.Logger
+	}
 	p.mu.Unlock()
 	return nil
 }
@@ -264,28 +299,36 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 	}
 	p.mu.Unlock()
 
+	logger := p.getLogger()
+
 	if h == nil {
 		return errors.New("transport.udp: NetworkHost is not bound")
 	}
 	sock, ok := h.PacketSocket(cfg.Socket)
 	if !ok {
-		return fmt.Errorf("transport.udp: shared packet socket %q not found", cfg.Socket)
+		err := fmt.Errorf("transport.udp: shared packet socket %q not found", cfg.Socket)
+		logger.Error("transport.udp listen failed", "socket_id", cfg.Socket, "err", err)
+		return err
 	}
 
 	tbl := getOrCreateDemuxTable(sock)
+	tbl.setLogger(logger)
 	ln := &listenerState{
 		cfg:      cfg,
 		sourceID: sourceID,
 		socketID: cfg.Socket,
 		ctx:      ctx,
 		handler:  handler,
+		logger:   logger,
 	}
 
 	if err := tbl.attachListener(ln); err != nil {
+		logger.Error("transport.udp listen failed", "socket_id", cfg.Socket, "err", err)
 		return err
 	}
 	if err := tbl.acquireSub(); err != nil {
 		tbl.detachListener(ln)
+		logger.Error("transport.udp subscribe packet socket failed", "socket_id", cfg.Socket, "err", err)
 		return err
 	}
 
@@ -304,6 +347,9 @@ func (p *Plugin) Listen(ctx context.Context, handler contract.InboundRawLinkHand
 	})
 	p.mu.Unlock()
 
+	logger.Info("transport.udp listener ready",
+		"socket_id", cfg.Socket, "local", sock.LocalEndpoint().String(),
+		"max_datagram_bytes", cfg.MaxDatagramBytes, "pending_handshake_limit", cfg.PendingHandshakeLimit)
 	return nil
 }
 
@@ -329,6 +375,7 @@ func (p *Plugin) Close() error {
 	if tbl != nil && ln != nil {
 		tbl.detachListener(ln)
 		tbl.releaseSub()
+		p.getLogger().Info("transport.udp listener closed", "socket_id", ln.socketID)
 	}
 	return nil
 }
@@ -409,29 +456,40 @@ func (c *connector) Connect(ctx context.Context, _ model.NodeID, rawSpec any, ra
 		CostWeight:        100,
 	}
 
+	logger := c.plugin.getLogger()
+
 	// Path A: SharedPacketSocket
 	if localOpts.Socket != "" {
 		sock, ok := h.PacketSocket(localOpts.Socket)
 		if !ok {
-			return nil, fmt.Errorf("transport.udp: shared packet socket %q not found", localOpts.Socket)
+			err := fmt.Errorf("transport.udp: shared packet socket %q not found", localOpts.Socket)
+			logger.Debug("transport.udp outbound connect failed", "direction", "outbound", "remote", spec.Address, "socket_id", localOpts.Socket, "err", err)
+			return nil, err
 		}
 		remoteAddr, err := sock.ResolveAddr(targetEP)
 		if err != nil {
+			logger.Debug("transport.udp resolve target failed", "direction", "outbound", "remote", spec.Address, "socket_id", localOpts.Socket, "err", err)
 			return nil, err
 		}
 		tbl := getOrCreateDemuxTable(sock)
+		tbl.setLoggerIfDefault(logger)
 		if err := tbl.acquireSub(); err != nil {
+			logger.Debug("transport.udp subscribe shared socket failed", "direction", "outbound", "remote", spec.Address, "socket_id", localOpts.Socket, "err", err)
 			return nil, err
 		}
 
-		carrier, err := tbl.newOutboundCarrier(remoteAddr, maxFrame)
+		carrier, err := tbl.newOutboundCarrier(remoteAddr, maxFrame, localOpts.Socket, logger)
 		if err != nil {
 			tbl.releaseSub()
+			logger.Debug("transport.udp create outbound carrier failed", "direction", "outbound", "remote", spec.Address, "socket_id", localOpts.Socket, "err", err)
 			return nil, err
 		}
 
 		localEP := cloneEndpointWithSocketID(sock.LocalEndpoint(), localOpts.Socket)
 		meta := model.NewLinkMeta(model.DirectionOutbound, PluginType, localEP, remoteAddr.Endpoint(), caps)
+		carrier.meta.Store(meta)
+		logger.Debug("transport.udp outbound link created",
+			"direction", "outbound", "socket_id", localOpts.Socket, "local", localEP.String(), "immediate_remote", remoteAddr.Endpoint().String())
 		return &rawLink{meta: meta, packet: carrier}, nil
 	}
 
@@ -441,15 +499,19 @@ func (c *connector) Connect(ctx context.Context, _ model.NodeID, rawSpec any, ra
 		ob, ok = h.Outbound("direct")
 	}
 	if !ok {
-		return nil, fmt.Errorf("transport.udp: outbound %q not found", localOpts.Outbound)
+		err := fmt.Errorf("transport.udp: outbound %q not found", localOpts.Outbound)
+		logger.Debug("transport.udp outbound connect failed", "direction", "outbound", "remote", spec.Address, "err", err)
+		return nil, err
 	}
 	pktSock, err := ob.ListenPacket(ctx, "")
 	if err != nil {
+		logger.Debug("transport.udp open exclusive packet socket failed", "direction", "outbound", "remote", spec.Address, "outbound", localOpts.Outbound, "err", err)
 		return nil, err
 	}
 	remoteAddr, err := pktSock.ResolveAddr(targetEP)
 	if err != nil {
 		_ = pktSock.Close()
+		logger.Debug("transport.udp resolve target failed", "direction", "outbound", "remote", spec.Address, "err", err)
 		return nil, err
 	}
 
@@ -459,9 +521,12 @@ func (c *connector) Connect(ctx context.Context, _ model.NodeID, rawSpec any, ra
 		return nil, err
 	}
 
-	carrier := newExclusiveUDPCarrier(pktSock, tok, remoteAddr, maxFrame)
+	carrier := newExclusiveUDPCarrier(pktSock, tok, remoteAddr, maxFrame, logger)
 	localEP := pktSock.LocalEndpoint()
 	meta := model.NewLinkMeta(model.DirectionOutbound, PluginType, localEP, remoteAddr.Endpoint(), caps)
+	carrier.meta.Store(meta)
+	logger.Debug("transport.udp outbound link created",
+		"direction", "outbound", "local", localEP.String(), "immediate_remote", remoteAddr.Endpoint().String())
 	return &rawLink{meta: meta, packet: carrier}, nil
 }
 
@@ -506,6 +571,62 @@ type listenerState struct {
 	socketID string
 	ctx      context.Context
 	handler  contract.InboundRawLinkHandler
+	logger   *slog.Logger
+}
+
+// observedPacketAddr structurally matches contract.ObservedPacketAddr (07 §1.2 改进 D)
+// without requiring edits to core/contract.
+type observedPacketAddr interface {
+	Observations() []model.ObservedEndpoint
+}
+
+func appendInitialObservations(meta *model.LinkMeta, from contract.PacketAddr) {
+	if meta == nil || from == nil {
+		return
+	}
+	opa, ok := from.(observedPacketAddr)
+	if !ok {
+		return
+	}
+	for _, obs := range opa.Observations() {
+		meta.AppendObservation(obs)
+	}
+}
+
+func appendRoamingObservations(meta *model.LinkMeta, from contract.PacketAddr) (prevEff, newEff model.EndpointDesc, changed bool) {
+	if meta == nil || from == nil {
+		return model.EndpointDesc{}, model.EndpointDesc{}, false
+	}
+	opa, ok := from.(observedPacketAddr)
+	if !ok {
+		return model.EndpointDesc{}, model.EndpointDesc{}, false
+	}
+	obs := opa.Observations()
+	if len(obs) == 0 {
+		return model.EndpointDesc{}, model.EndpointDesc{}, false
+	}
+	var latestVerified *model.ObservedEndpoint
+	for i := len(obs) - 1; i >= 0; i-- {
+		if obs[i].Verified {
+			latestVerified = &obs[i]
+			break
+		}
+	}
+	if latestVerified == nil {
+		return model.EndpointDesc{}, model.EndpointDesc{}, false
+	}
+	prevEff = meta.EffectiveRemote()
+	if prevEff.Kind == latestVerified.Endpoint.Kind &&
+		prevEff.Value == latestVerified.Endpoint.Value &&
+		prevEff.Transport == latestVerified.Endpoint.Transport {
+		return prevEff, prevEff, false
+	}
+	for _, o := range obs {
+		if o.Verified {
+			meta.AppendObservation(o)
+		}
+	}
+	return prevEff, meta.EffectiveRemote(), true
 }
 
 type pendingEntry struct {
@@ -592,10 +713,16 @@ type demuxTable struct {
 	sock    contract.SharedPacketSocket
 	cookies *cookieSecretManager
 
-	mu       sync.RWMutex
-	links    map[uint32]*udpCarrier
-	pending  map[uint32]pendingEntry
-	listener *listenerState
+	logger  atomic.Pointer[slog.Logger]
+	dosRL   *events.RateLimiter
+	dropRL  *events.RateLimiter
+	evictRL *events.RateLimiter
+
+	mu           sync.RWMutex
+	links        map[uint32]*udpCarrier
+	pending      map[uint32]pendingEntry
+	listener     *listenerState
+	inCookieMode bool
 
 	subMu   sync.Mutex
 	subRefs int
@@ -605,13 +732,36 @@ type demuxTable struct {
 
 func getOrCreateDemuxTable(sock contract.SharedPacketSocket) *demuxTable {
 	return sock.Attachment(PluginType, func() any {
-		return &demuxTable{
+		t := &demuxTable{
 			sock:    sock,
 			cookies: newCookieSecretManager(),
+			dosRL:   events.NewRateLimiter(events.DefaultRateLimitInterval),
+			dropRL:  events.NewRateLimiter(events.DefaultRateLimitInterval),
+			evictRL: events.NewRateLimiter(events.DefaultRateLimitInterval),
 			links:   make(map[uint32]*udpCarrier),
 			pending: make(map[uint32]pendingEntry),
 		}
+		return t
 	}).(*demuxTable)
+}
+
+func (t *demuxTable) setLogger(l *slog.Logger) {
+	if l != nil {
+		t.logger.Store(l)
+	}
+}
+
+func (t *demuxTable) setLoggerIfDefault(l *slog.Logger) {
+	if l != nil {
+		t.logger.CompareAndSwap(nil, l)
+	}
+}
+
+func (t *demuxTable) getLogger() *slog.Logger {
+	if l := t.logger.Load(); l != nil {
+		return l
+	}
+	return slog.Default()
 }
 
 func (t *demuxTable) attachListener(ln *listenerState) error {
@@ -629,6 +779,7 @@ func (t *demuxTable) detachListener(ln *listenerState) {
 	var toClose []*udpCarrier
 	if t.listener == ln {
 		t.listener = nil
+		t.inCookieMode = false
 		for tok, pe := range t.pending {
 			toClose = append(toClose, pe.carrier)
 			delete(t.pending, tok)
@@ -689,7 +840,7 @@ func (t *demuxTable) writePacket(pkt []byte, to contract.PacketAddr) error {
 	return err
 }
 
-func (t *demuxTable) newOutboundCarrier(remoteAddr contract.PacketAddr, maxFrame int) (*udpCarrier, error) {
+func (t *demuxTable) newOutboundCarrier(remoteAddr contract.PacketAddr, maxFrame int, socketID string, logger *slog.Logger) (*udpCarrier, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var tok uint32
@@ -706,12 +857,15 @@ func (t *demuxTable) newOutboundCarrier(remoteAddr contract.PacketAddr, maxFrame
 	if tok == 0 {
 		return nil, errors.New("transport.udp: failed to allocate unique LinkToken")
 	}
-	c := newSharedUDPCarrier(t, tok, false, remoteAddr, maxFrame)
+	c := newSharedUDPCarrier(t, tok, false, remoteAddr, maxFrame, socketID, logger)
 	t.links[tok] = c
 	return c, nil
 }
 
 func (t *demuxTable) removeCarrier(tok uint32, c *udpCarrier) {
+	var exitedDoS bool
+	var pendingCount int
+	var socketID string
 	t.mu.Lock()
 	if cur, ok := t.links[tok]; ok && cur == c {
 		delete(t.links, tok)
@@ -719,15 +873,38 @@ func (t *demuxTable) removeCarrier(tok uint32, c *udpCarrier) {
 	if pe, ok := t.pending[tok]; ok && pe.carrier == c {
 		delete(t.pending, tok)
 	}
+	if t.inCookieMode && t.listener != nil && len(t.pending) < t.listener.cfg.PendingHandshakeLimit {
+		t.inCookieMode = false
+		exitedDoS = true
+		pendingCount = len(t.pending)
+		socketID = t.listener.socketID
+	}
 	t.mu.Unlock()
+	if exitedDoS {
+		t.getLogger().Info("transport.udp exited cookie anti-DoS mode",
+			"socket_id", socketID, "pending", pendingCount)
+	}
 }
 
 func (t *demuxTable) markConfirmed(tok uint32, c *udpCarrier) {
+	var exitedDoS bool
+	var pendingCount int
+	var socketID string
 	t.mu.Lock()
 	if pe, ok := t.pending[tok]; ok && pe.carrier == c {
 		delete(t.pending, tok)
 	}
+	if t.inCookieMode && t.listener != nil && len(t.pending) < t.listener.cfg.PendingHandshakeLimit {
+		t.inCookieMode = false
+		exitedDoS = true
+		pendingCount = len(t.pending)
+		socketID = t.listener.socketID
+	}
 	t.mu.Unlock()
+	if exitedDoS {
+		t.getLogger().Info("transport.udp exited cookie anti-DoS mode",
+			"socket_id", socketID, "pending", pendingCount)
+	}
 }
 
 func (t *demuxTable) isActiveSub(sub contract.PacketSubscription) bool {
@@ -746,24 +923,42 @@ func (t *demuxTable) readLoop(sub contract.PacketSubscription) {
 			if errors.Is(err, contract.ErrClosed) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || !t.isActiveSub(sub) {
 				return
 			}
+			if emit, sup := t.dropRL.Allow(time.Now()); emit {
+				t.getLogger().Debug("transport.udp shared socket read error",
+					"socket_id", t.sock.ID(), "err", err, "suppressed", sup)
+			}
 			continue
 		}
 		t.handleDatagram(buf[:n], from, sub)
 	}
 }
 
+func (t *demuxTable) logDropped(reason string, from contract.PacketAddr) {
+	if emit, sup := t.dropRL.Allow(time.Now()); emit {
+		remote := ""
+		if from != nil {
+			remote = from.String()
+		}
+		t.getLogger().Debug("transport.udp dropped datagram",
+			"socket_id", t.sock.ID(), "remote", remote, "reason", reason, "suppressed", sup)
+	}
+}
+
 func (t *demuxTable) handleDatagram(pkt []byte, from contract.PacketAddr, sub contract.PacketSubscription) {
 	if len(pkt) < udpHeaderBytes {
+		t.logDropped("short_header", from)
 		return
 	}
 	tok := binary.BigEndian.Uint32(pkt[:4])
 	if tok == 0 || tok == 0xFFFFFFFF {
+		t.logDropped("reserved_token", from)
 		return
 	}
 	typ := pkt[4]
 
 	// PRIME packets are silently dropped by receivers (04 §6.1).
 	if typ == udpTypePrime {
+		t.logDropped("prime", from)
 		return
 	}
 
@@ -777,11 +972,13 @@ func (t *demuxTable) handleDatagram(pkt []byte, from contract.PacketAddr, sub co
 			existing.onDataReceived(pkt[udpHeaderBytes:], from)
 		case udpTypeDataWithCookie:
 			if len(pkt) < udpHeaderBytes+cookieBytes {
+				t.logDropped("short_cookie_data", from)
 				return
 			}
 			existing.onDataReceived(pkt[udpHeaderBytes+cookieBytes:], from)
 		case udpTypeCookieChallenge:
 			if len(pkt) != udpHeaderBytes+cookieBytes {
+				t.logDropped("invalid_cookie_challenge", from)
 				return
 			}
 			var cookie [cookieBytes]byte
@@ -793,11 +990,13 @@ func (t *demuxTable) handleDatagram(pkt []byte, from contract.PacketAddr, sub co
 
 	// Unknown LinkToken: only inbound listener handles DATA or DATA_WITH_COOKIE.
 	if typ != udpTypeData && typ != udpTypeDataWithCookie {
+		t.logDropped("unknown_link_type", from)
 		return
 	}
 
 	var framePayload []byte
 	var cookieOK bool
+	var exitedDoS bool
 
 	t.mu.Lock()
 	// Re-check under write lock
@@ -816,6 +1015,7 @@ func (t *demuxTable) handleDatagram(pkt []byte, from contract.PacketAddr, sub co
 	ln := t.listener
 	if ln == nil {
 		t.mu.Unlock()
+		t.logDropped("no_listener", from)
 		return
 	}
 
@@ -834,16 +1034,32 @@ func (t *demuxTable) handleDatagram(pkt []byte, from contract.PacketAddr, sub co
 			}
 		}
 	}
+	if t.inCookieMode && len(t.pending) < ln.cfg.PendingHandshakeLimit {
+		t.inCookieMode = false
+		exitedDoS = true
+	}
 
 	if typ == udpTypeDataWithCookie {
 		if len(pkt) < udpHeaderBytes+cookieBytes {
+			pendingAfter := len(t.pending)
 			t.mu.Unlock()
 			closeExpired(expired)
+			if exitedDoS {
+				ln.logger.Info("transport.udp exited cookie anti-DoS mode",
+					"socket_id", ln.socketID, "pending", pendingAfter)
+			}
+			t.logDropped("short_cookie_data", from)
 			return
 		}
 		if !t.cookies.verify(tok, from, pkt[udpHeaderBytes:udpHeaderBytes+cookieBytes]) {
+			pendingAfter := len(t.pending)
 			t.mu.Unlock()
 			closeExpired(expired)
+			if exitedDoS {
+				ln.logger.Info("transport.udp exited cookie anti-DoS mode",
+					"socket_id", ln.socketID, "pending", pendingAfter)
+			}
+			t.logDropped("invalid_cookie", from)
 			return
 		}
 		cookieOK = true
@@ -851,9 +1067,19 @@ func (t *demuxTable) handleDatagram(pkt []byte, from contract.PacketAddr, sub co
 	} else {
 		// DATA with unknown token: check anti-DoS pending limit.
 		if len(t.pending) >= ln.cfg.PendingHandshakeLimit {
+			enteredDoS := !t.inCookieMode
+			t.inCookieMode = true
+			pendingCount := len(t.pending)
 			cookie := t.cookies.issue(tok, from)
 			t.mu.Unlock()
 			closeExpired(expired)
+			if enteredDoS {
+				ln.logger.Warn("transport.udp pending handshake limit reached; entering cookie anti-DoS mode",
+					"socket_id", ln.socketID, "pending", pendingCount, "limit", ln.cfg.PendingHandshakeLimit, "remote", from.String())
+			} else if emit, sup := t.dosRL.Allow(now); emit {
+				ln.logger.Warn("transport.udp cookie anti-DoS mode active; issuing challenge",
+					"socket_id", ln.socketID, "pending", pendingCount, "remote", from.String(), "suppressed", sup)
+			}
 			var challenge [udpHeaderBytes + cookieBytes]byte
 			binary.BigEndian.PutUint32(challenge[:4], tok)
 			challenge[4] = udpTypeCookieChallenge
@@ -865,7 +1091,7 @@ func (t *demuxTable) handleDatagram(pkt []byte, from contract.PacketAddr, sub co
 	}
 
 	maxFrame := ln.cfg.MaxDatagramBytes - udpHeaderBytes
-	carrier := newSharedUDPCarrier(t, tok, true, from, maxFrame)
+	carrier := newSharedUDPCarrier(t, tok, true, from, maxFrame, ln.socketID, ln.logger)
 	t.links[tok] = carrier
 	if !cookieOK {
 		t.pending[tok] = pendingEntry{carrier: carrier, createdAt: now}
@@ -874,11 +1100,20 @@ func (t *demuxTable) handleDatagram(pkt []byte, from contract.PacketAddr, sub co
 		// while allowing creation above pending_handshake_limit.
 		t.pending[tok] = pendingEntry{carrier: carrier, createdAt: now}
 	}
+	pendingAfter := len(t.pending)
 	t.mu.Unlock()
 
-	closeExpired(expired)
-
-	carrier.onDataReceived(framePayload, from)
+	if len(expired) > 0 {
+		closeExpired(expired)
+		if emit, sup := t.evictRL.Allow(now); emit {
+			ln.logger.Debug("transport.udp evicted expired pending handshakes",
+				"socket_id", ln.socketID, "count", len(expired), "suppressed", sup)
+		}
+	}
+	if exitedDoS {
+		ln.logger.Info("transport.udp exited cookie anti-DoS mode",
+			"socket_id", ln.socketID, "pending", pendingAfter)
+	}
 
 	localEP := cloneEndpointWithSocketID(t.sock.LocalEndpoint(), ln.socketID)
 	caps := model.LinkCapabilities{
@@ -888,6 +1123,16 @@ func (t *demuxTable) handleDatagram(pkt []byte, from contract.PacketAddr, sub co
 		CostWeight:        100,
 	}
 	meta := model.NewLinkMeta(model.DirectionInbound, ln.sourceID, localEP, from.Endpoint(), caps)
+	appendInitialObservations(meta, from)
+	carrier.meta.Store(meta)
+
+	carrier.onDataReceived(framePayload, from)
+
+	ln.logger.Debug("transport.udp accepted inbound link",
+		"direction", "inbound", "socket_id", ln.socketID,
+		"local", localEP.String(), "remote", meta.EffectiveRemote().String(),
+		"immediate_remote", meta.ImmediateRemote().String(), "cookie_verified", cookieOK)
+
 	link := &rawLink{meta: meta, packet: carrier}
 	go ln.handler(ln.ctx, link)
 }
@@ -902,10 +1147,14 @@ type udpCarrier struct {
 	token         uint32
 	isInbound     bool
 	maxFrameBytes int
+	socketID      string
+	logger        *slog.Logger
+	dropRL        *events.RateLimiter
+	meta          atomic.Pointer[model.LinkMeta]
 
-	table   *demuxTable          // non-nil when backed by SharedPacketSocket
-	excl    contract.PacketSocket // non-nil when backed by exclusive PacketSocket
-	exclWG  sync.WaitGroup
+	table  *demuxTable           // non-nil when backed by SharedPacketSocket
+	excl   contract.PacketSocket // non-nil when backed by exclusive PacketSocket
+	exclWG sync.WaitGroup
 
 	remoteMu   sync.RWMutex
 	remoteAddr contract.PacketAddr
@@ -926,11 +1175,17 @@ type udpCarrier struct {
 	dlNotify chan struct{}
 }
 
-func newSharedUDPCarrier(t *demuxTable, tok uint32, isInbound bool, remote contract.PacketAddr, maxFrame int) *udpCarrier {
+func newSharedUDPCarrier(t *demuxTable, tok uint32, isInbound bool, remote contract.PacketAddr, maxFrame int, socketID string, logger *slog.Logger) *udpCarrier {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &udpCarrier{
 		token:             tok,
 		isInbound:         isInbound,
 		maxFrameBytes:     maxFrame,
+		socketID:          socketID,
+		logger:            logger,
+		dropRL:            events.NewRateLimiter(events.DefaultRateLimitInterval),
 		table:             t,
 		remoteAddr:        remote,
 		awaitingFirstResp: !isInbound,
@@ -940,11 +1195,16 @@ func newSharedUDPCarrier(t *demuxTable, tok uint32, isInbound bool, remote contr
 	}
 }
 
-func newExclusiveUDPCarrier(sock contract.PacketSocket, tok uint32, remote contract.PacketAddr, maxFrame int) *udpCarrier {
+func newExclusiveUDPCarrier(sock contract.PacketSocket, tok uint32, remote contract.PacketAddr, maxFrame int, logger *slog.Logger) *udpCarrier {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	c := &udpCarrier{
 		token:             tok,
 		isInbound:         false,
 		maxFrameBytes:     maxFrame,
+		logger:            logger,
+		dropRL:            events.NewRateLimiter(events.DefaultRateLimitInterval),
 		excl:              sock,
 		remoteAddr:        remote,
 		awaitingFirstResp: true,
@@ -966,13 +1226,24 @@ func (c *udpCarrier) exclusiveReadLoop() {
 			if c.closed.Load() || errors.Is(err, contract.ErrClosed) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
 				return
 			}
+			if emit, sup := c.dropRL.Allow(time.Now()); emit && c.logger != nil {
+				c.logger.Debug("transport.udp exclusive socket read error", "err", err, "suppressed", sup)
+			}
 			continue
 		}
 		if n < udpHeaderBytes {
+			if emit, sup := c.dropRL.Allow(time.Now()); emit && c.logger != nil {
+				c.logger.Debug("transport.udp dropped short datagram on exclusive socket",
+					"reason", "short_header", "suppressed", sup)
+			}
 			continue
 		}
 		tok := binary.BigEndian.Uint32(buf[:4])
 		if tok != c.token {
+			if emit, sup := c.dropRL.Allow(time.Now()); emit && c.logger != nil {
+				c.logger.Debug("transport.udp dropped mismatched datagram on exclusive socket",
+					"reason", "token_mismatch", "suppressed", sup)
+			}
 			continue
 		}
 		switch buf[4] {
@@ -1007,10 +1278,40 @@ func (c *udpCarrier) CommitOrigin(origin any) {
 		return
 	}
 	c.remoteMu.Lock()
+	prevAddr := c.remoteAddr
 	c.remoteAddr = addr
 	c.remoteMu.Unlock()
 	if c.table != nil && c.isInbound {
 		c.table.markConfirmed(c.token, c)
+	}
+
+	meta := c.meta.Load()
+	prevEff, _, obsChanged := appendRoamingObservations(meta, addr)
+	addrChanged := prevAddr != nil && prevAddr.String() != addr.String()
+
+	if (addrChanged || obsChanged) && c.logger != nil {
+		dir := "outbound"
+		if c.isInbound {
+			dir = "inbound"
+		}
+		effStr := addr.Endpoint().String()
+		if meta != nil {
+			effStr = meta.EffectiveRemote().String()
+		}
+		prevStr := ""
+		if addrChanged {
+			prevStr = prevAddr.String()
+		} else if obsChanged {
+			prevStr = prevEff.String()
+		}
+		c.logger.Info("transport.udp peer address roamed",
+			"direction", dir,
+			"socket_id", c.socketID,
+			"remote", effStr,
+			"immediate_remote", addr.String(),
+			"previous_remote", prevStr,
+			"observed_changed", obsChanged,
+		)
 	}
 }
 
@@ -1041,6 +1342,14 @@ func (c *udpCarrier) onDataReceived(payload []byte, from contract.PacketAddr) {
 	default:
 		// Bounded queue full: drop newest (UDP is unreliable) and release buffer.
 		buf.Release()
+		if emit, sup := c.dropRL.Allow(time.Now()); emit && c.logger != nil {
+			remote := ""
+			if from != nil {
+				remote = from.String()
+			}
+			c.logger.Debug("transport.udp carrier receive queue full, dropped datagram",
+				"socket_id", c.socketID, "remote", remote, "reason", "rx_queue_full", "suppressed", sup)
+		}
 	}
 }
 
