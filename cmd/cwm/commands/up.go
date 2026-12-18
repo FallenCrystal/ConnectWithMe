@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -17,16 +16,12 @@ import (
 	"ConnectWithMe/cmd/cwm/adminipc"
 	"ConnectWithMe/core/config"
 	"ConnectWithMe/core/contract"
+	"ConnectWithMe/core/events"
 	"ConnectWithMe/core/model"
 	"ConnectWithMe/core/registry"
 	"ConnectWithMe/core/runtime"
 	"ConnectWithMe/templates"
 	"github.com/spf13/cobra"
-)
-
-const (
-	defaultLogMaxSize  int64 = 10 * 1024 * 1024
-	defaultLogMaxFiles int   = 5
 )
 
 type fatalAuthNotice struct {
@@ -126,18 +121,14 @@ func newUpCmd(opts *rootOptions) *cobra.Command {
 				return failWithCode(code, err.Error(), suggestion, diagnosticsOrFallback(err, profilePath))
 			}
 
-			// Step 3: Build slog.Logger with lock-free *slog.LevelVar for live level reload
-			// (console always on stderr; optional rotating log file).
+			// Step 3: Build slog.Logger with core/events primitives: lock-free DynamicLevel,
+			// RedactingHandler wrapping BOTH console and file handlers, and RotatingFileWriter.
 			cliLogLevelOverride := opts.logLevel != ""
 			consoleLevelStr := opts.logLevel
 			if consoleLevelStr == "" {
 				consoleLevelStr = loadRes.Root.Runtime.Console.Level
 			}
-			if consoleLevelStr == "" {
-				consoleLevelStr = "info"
-			}
-			consoleLevelVar := new(slog.LevelVar)
-			consoleLevelVar.Set(parseSlogLevel(consoleLevelStr))
+			consoleLevelVar := events.NewDynamicLevel(events.ParseLevelOrDefault(consoleLevelStr, slog.LevelInfo))
 			consoleFormat := loadRes.Root.Runtime.Console.Format
 			if consoleFormat == "" {
 				consoleFormat = "auto"
@@ -148,6 +139,7 @@ func newUpCmd(opts *rootOptions) *cobra.Command {
 			} else {
 				consoleHandler = slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: consoleLevelVar})
 			}
+			consoleHandler = events.NewRedactingHandler(consoleHandler)
 
 			logFileDisplay := ""
 			logFileAbs := ""
@@ -163,31 +155,26 @@ func newUpCmd(opts *rootOptions) *cobra.Command {
 				logFileAbs = loadRes.ResolvePath(loadRes.Root.Runtime.LogFile.Path)
 			}
 
-			var rotWriter *rotatingFileWriter
-			var fileLevelVar *slog.LevelVar
+			var rotWriter *events.RotatingFileWriter
+			var fileLevelVar *events.DynamicLevel
 			rootHandler := consoleHandler
 			if logFileAbs != "" {
 				maxSize := loadRes.Root.Runtime.LogFile.MaxSize.Int64()
 				if maxSize <= 0 {
-					maxSize = defaultLogMaxSize
+					maxSize = events.DefaultLogMaxSize
 				}
 				maxFiles := loadRes.Root.Runtime.LogFile.MaxFiles
 				if maxFiles <= 0 {
-					maxFiles = defaultLogMaxFiles
-				}
-				fileLevelStr := loadRes.Root.Runtime.LogFile.Level
-				if fileLevelStr == "" {
-					fileLevelStr = "debug"
+					maxFiles = events.DefaultLogMaxFiles
 				}
 				var err error
-				rotWriter, err = newRotatingFileWriter(logFileAbs, maxSize, maxFiles)
+				rotWriter, err = events.NewRotatingFileWriter(logFileAbs, maxSize, maxFiles)
 				if err != nil {
 					return failWithCode(1, fmt.Sprintf("open log file %s: %v", logFileAbs, err), "请检查日志文件目录权限。", nil)
 				}
-				fileLevelVar = new(slog.LevelVar)
-				fileLevelVar.Set(parseSlogLevel(fileLevelStr))
-				fileHandler := slog.NewJSONHandler(rotWriter, &slog.HandlerOptions{Level: fileLevelVar})
-				rootHandler = newFanoutSlogHandler(consoleHandler, fileHandler)
+				fileLevelVar = events.NewDynamicLevel(events.ParseLevelOrDefault(loadRes.Root.Runtime.LogFile.Level, slog.LevelDebug))
+				fileHandler := events.NewRedactingHandler(slog.NewJSONHandler(rotWriter, &slog.HandlerOptions{Level: fileLevelVar}))
+				rootHandler = events.NewFanoutHandler(consoleHandler, fileHandler)
 			}
 			closeLogWriter := func() {
 				if rotWriter != nil {
@@ -470,8 +457,8 @@ type liveReloader struct {
 	eng                 *runtime.EngineRuntime
 	reloadEngineFn      func(ctx context.Context, newLoad *config.LoadResult, reason string) (contract.ConfigReloadedEvent, error)
 	cliLogLevelOverride bool
-	consoleLevelVar     *slog.LevelVar
-	fileLevelVar        *slog.LevelVar
+	consoleLevelVar     *events.DynamicLevel
+	fileLevelVar        *events.DynamicLevel
 	logger              *slog.Logger
 	runCtx              context.Context
 	triggerCh           chan string
@@ -512,22 +499,14 @@ func (r *liveReloader) triggerAsync(reason string) {
 func (r *liveReloader) applyLogLevels(consoleLevel, fileLevel string) bool {
 	changed := false
 	if !r.cliLogLevelOverride && r.consoleLevelVar != nil {
-		cl := consoleLevel
-		if cl == "" {
-			cl = "info"
-		}
-		next := parseSlogLevel(cl)
+		next := events.ParseLevelOrDefault(consoleLevel, slog.LevelInfo)
 		if r.consoleLevelVar.Level() != next {
 			r.consoleLevelVar.Set(next)
 			changed = true
 		}
 	}
 	if r.fileLevelVar != nil {
-		fl := fileLevel
-		if fl == "" {
-			fl = "debug"
-		}
-		next := parseSlogLevel(fl)
+		next := events.ParseLevelOrDefault(fileLevel, slog.LevelDebug)
 		if r.fileLevelVar.Level() != next {
 			r.fileLevelVar.Set(next)
 			changed = true
@@ -731,160 +710,4 @@ func lookupLinkMetrics(eng *runtime.EngineRuntime, netID model.NetworkID, peer m
 		}
 	}
 	return 0, 0, false
-}
-
-func parseSlogLevel(s string) slog.Level {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "debug":
-		return slog.LevelDebug
-	case "warn":
-		return slog.LevelWarn
-	case "error":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
-	}
-}
-
-type rotatingFileWriter struct {
-	mu       sync.Mutex
-	path     string
-	maxSize  int64
-	maxFiles int
-	file     *os.File
-	size     int64
-}
-
-func newRotatingFileWriter(path string, maxSize int64, maxFiles int) (*rotatingFileWriter, error) {
-	if maxSize <= 0 {
-		maxSize = defaultLogMaxSize
-	}
-	if maxFiles <= 0 {
-		maxFiles = defaultLogMaxFiles
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return nil, err
-	}
-	var size int64
-	if info, err := f.Stat(); err == nil {
-		size = info.Size()
-	}
-	return &rotatingFileWriter{
-		path:     path,
-		maxSize:  maxSize,
-		maxFiles: maxFiles,
-		file:     f,
-		size:     size,
-	}, nil
-}
-
-func (w *rotatingFileWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.file == nil {
-		return 0, os.ErrClosed
-	}
-	if w.maxSize > 0 && w.size > 0 && w.size+int64(len(p)) > w.maxSize {
-		if err := w.rotateLocked(); err != nil {
-			return 0, err
-		}
-	}
-	n, err := w.file.Write(p)
-	w.size += int64(n)
-	return n, err
-}
-
-func (w *rotatingFileWriter) rotateLocked() error {
-	if w.file != nil {
-		_ = w.file.Close()
-		w.file = nil
-	}
-
-	if w.maxFiles <= 1 {
-		_ = os.Remove(w.path)
-	} else {
-		oldest := fmt.Sprintf("%s.%d", w.path, w.maxFiles-1)
-		_ = os.Remove(oldest)
-		for i := w.maxFiles - 2; i >= 1; i-- {
-			src := fmt.Sprintf("%s.%d", w.path, i)
-			dst := fmt.Sprintf("%s.%d", w.path, i+1)
-			_ = os.Rename(src, dst)
-		}
-		_ = os.Rename(w.path, fmt.Sprintf("%s.1", w.path))
-	}
-
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	w.file = f
-	w.size = 0
-	return nil
-}
-
-func (w *rotatingFileWriter) Close() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.file == nil {
-		return nil
-	}
-	err := w.file.Close()
-	w.file = nil
-	return err
-}
-
-type fanoutSlogHandler struct {
-	handlers []slog.Handler
-}
-
-func newFanoutSlogHandler(handlers ...slog.Handler) slog.Handler {
-	var list []slog.Handler
-	for _, h := range handlers {
-		if h != nil {
-			list = append(list, h)
-		}
-	}
-	return &fanoutSlogHandler{handlers: list}
-}
-
-func (f *fanoutSlogHandler) Enabled(ctx context.Context, level slog.Level) bool {
-	for _, h := range f.handlers {
-		if h.Enabled(ctx, level) {
-			return true
-		}
-	}
-	return false
-}
-
-func (f *fanoutSlogHandler) Handle(ctx context.Context, r slog.Record) error {
-	var firstErr error
-	for _, h := range f.handlers {
-		if h.Enabled(ctx, r.Level) {
-			if err := h.Handle(ctx, r.Clone()); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
-	return firstErr
-}
-
-func (f *fanoutSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	next := make([]slog.Handler, len(f.handlers))
-	for i, h := range f.handlers {
-		next[i] = h.WithAttrs(attrs)
-	}
-	return &fanoutSlogHandler{handlers: next}
-}
-
-func (f *fanoutSlogHandler) WithGroup(name string) slog.Handler {
-	next := make([]slog.Handler, len(f.handlers))
-	for i, h := range f.handlers {
-		next[i] = h.WithGroup(name)
-	}
-	return &fanoutSlogHandler{handlers: next}
 }

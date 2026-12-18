@@ -89,7 +89,7 @@ func WithLogger(l *slog.Logger) EngineOption {
 	return func(e *EngineRuntime) {
 		if l != nil {
 			e.rawLogger = l
-			e.Logger = l.With(slog.String("component", "engine"))
+			e.Logger = events.ComponentLogger(l, "engine")
 		}
 	}
 }
@@ -122,7 +122,7 @@ func NewEmptyEngine(reg *registry.Registry, opts ...EngineOption) *EngineRuntime
 		Events:          events.NewBus(),
 		Version:         "0.1.0",
 		rawLogger:       baseLog,
-		Logger:          baseLog.With(slog.String("component", "engine")),
+		Logger:          events.ComponentLogger(baseLog, "engine"),
 		shutdownTimeout: 5 * time.Second,
 		attachments:     make(map[string]any),
 	}

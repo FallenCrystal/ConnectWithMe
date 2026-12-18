@@ -27,6 +27,8 @@ import (
 	_ "ConnectWithMe/plugins/discovery/hostrelay"
 	_ "ConnectWithMe/plugins/discovery/reflexive"
 	_ "ConnectWithMe/plugins/discovery/static"
+	_ "ConnectWithMe/plugins/discovery/stun"
+	_ "ConnectWithMe/plugins/discovery/udppunch"
 
 	// Standard mux plugin
 	_ "ConnectWithMe/plugins/mux/multipath"
@@ -39,6 +41,13 @@ import (
 	_ "ConnectWithMe/plugins/codec/passthrough"
 
 	// Standard service plugins (tcpforward registers 2 specs, udpforward registers 2 specs)
+	_ "ConnectWithMe/plugins/service/dynprobe"
+	_ "ConnectWithMe/plugins/service/lanbeacon"
 	_ "ConnectWithMe/plugins/service/tcpforward"
+	_ "ConnectWithMe/plugins/service/tun"
 	_ "ConnectWithMe/plugins/service/udpforward"
+
+	// Standard bridge plugins (process registers 3 specs, wasm registers 3 specs)
+	_ "ConnectWithMe/plugins/bridge/process"
+	_ "ConnectWithMe/plugins/bridge/wasm"
 )

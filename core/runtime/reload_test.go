@@ -953,8 +953,9 @@ func TestPhase6_Suite11_ImmediatePeerRevocation_GrantPurge_ZeroDrop(t *testing.T
 		{Name: "ClientB", PublicKey: noiseauth.EncodeKey(pubB), PublishServices: []string{"other_only"}},
 	})
 
+	reloadedCfg := loadConfigForTest(t, nil, hostProfile)
 	reloadStart := time.Now()
-	summary, err := hostEng.Reload(ctx, loadConfigForTest(t, nil, hostProfile), "api")
+	summary, err := hostEng.Reload(ctx, reloadedCfg, "api")
 	if err != nil {
 		t.Fatalf("Host Reload: %v", err)
 	}

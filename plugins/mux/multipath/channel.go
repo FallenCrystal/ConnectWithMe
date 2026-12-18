@@ -586,6 +586,11 @@ func (c *multipathChannel) Reset(code uint32) error {
 	changed := c.localReset(code, contract.ErrClosed)
 	c.mux.removeChannel(c.id)
 	if changed {
+		c.mux.log().Debug("multipath channel reset locally",
+			"peer", c.peer.NodeID,
+			"channel_id", c.id,
+			"code", code,
+		)
 		c.mux.sendControlChanReset(c.id, code)
 	}
 	return nil
@@ -836,6 +841,7 @@ func (c *multipathChannel) handleIncomingStreamData(hdr streamDataHeader, payloa
 			if used+payloadBuf.Len() > int(c.localRecvWindow) && len(c.oooMap) > 0 {
 				payloadBuf.Release()
 				c.recvMu.Unlock()
+				c.mux.logHotPathDrop(now, "ooo_recv_window_full", 0, c.id)
 				return
 			}
 			c.oooMap[hdr.Seq] = oooEntry{flags: hdr.Flags, buf: payloadBuf}
@@ -949,6 +955,11 @@ func (c *multipathChannel) handleIncomingStreamData(hdr streamDataHeader, payloa
 	c.recvMu.Unlock()
 
 	if protoErr && !c.isControl {
+		c.mux.log().Warn("multipath channel protocol error; resetting channel",
+			"peer", c.peer.NodeID,
+			"channel_id", c.id,
+			"code", resetCodeProtoError,
+		)
 		_ = c.Reset(resetCodeProtoError)
 		return
 	}
@@ -1168,6 +1179,7 @@ func (c *multipathChannel) pushDatagramLocked(buf *model.Buffer) {
 	if len(c.dgramQueue) >= maxDatagramRecvQueue {
 		c.dgramQueue[0].Release()
 		c.dgramQueue = c.dgramQueue[1:]
+		c.mux.logHotPathDrop(time.Now(), "datagram_recv_queue_overflow", 0, c.id)
 	}
 	c.dgramQueue = append(c.dgramQueue, buf)
 	c.recvCond.Broadcast()

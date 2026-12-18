@@ -49,10 +49,7 @@ func withPluginLogger(netLogger *slog.Logger, netID model.NetworkID, pluginType,
 	if netLogger == nil {
 		return events.PluginLogger(slog.Default(), netID, pluginType, pluginID)
 	}
-	return netLogger.With(
-		slog.String("plugin_type", pluginType),
-		slog.String("plugin_id", pluginID),
-	)
+	return events.WithPlugin(netLogger, pluginType, pluginID)
 }
 
 func (h *boundNetworkHost) Logger() *slog.Logger {
@@ -340,8 +337,8 @@ func (h *networkHost) OpenServiceChannel(ctx context.Context, req contract.OpenS
 				desc = matches[0]
 				hasDesc = true
 				target = desc.OwnerNode
-				if h.rt.Logger != nil {
-					h.rt.Logger.Warn("multiple non-anchor providers for service; selecting lexicographically smallest owner",
+				if l := h.rt.netLogger(); l != nil {
+					l.Warn("multiple non-anchor providers for service; selecting lexicographically smallest owner",
 						"service_id", req.ServiceID, "owner", target)
 				}
 			}

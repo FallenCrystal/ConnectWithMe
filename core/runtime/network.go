@@ -199,7 +199,7 @@ func NewNetworkRuntime(cfg NetworkRuntimeConfig) *NetworkRuntime {
 		Engine:              cfg.Engine,
 		Events:              bus,
 		Logger:              logger,
-		netLog:              logger.With(slog.String("component", "network")),
+		netLog:              events.ComponentLogger(logger, "network"),
 		Auth:                cfg.Auth,
 		MuxSpec:             cfg.MuxSpec,
 		MuxCfg:              cfg.MuxCfg,
@@ -227,7 +227,7 @@ func NewNetworkRuntime(cfg NetworkRuntimeConfig) *NetworkRuntime {
 	}
 	rt.host = &networkHost{rt: rt}
 	rt.Host = rt.host
-	rt.Control = control.NewController(&runtimeControlHost{rt: rt}, logger.With(slog.String("component", "control")))
+	rt.Control = control.NewController(&runtimeControlHost{rt: rt}, events.ComponentLogger(logger, "control"))
 	return rt
 }
 
@@ -308,7 +308,7 @@ func (rt *NetworkRuntime) revokePluginLocalEndpoints(pluginID string) {
 func (rt *NetworkRuntime) AddPacketSocket(id string, raw contract.PacketSocket) (*SharedPacketSocket, error) {
 	var sockLogger *slog.Logger
 	if rt.Logger != nil {
-		sockLogger = rt.Logger.With(slog.String("component", "packetsock"), slog.String("socket_id", id))
+		sockLogger = events.ComponentLogger(rt.Logger, "packetsock").With(slog.String("socket_id", id))
 	}
 	s, err := newSharedPacketSocketWithLogger(id, raw, sockLogger)
 	if err != nil {
@@ -1638,7 +1638,7 @@ func (rt *NetworkRuntime) Start(ctx context.Context) error {
 		}
 		var sockLogger *slog.Logger
 		if rt.Logger != nil {
-			sockLogger = rt.Logger.With(slog.String("component", "packetsock"), slog.String("socket_id", psm.ID))
+			sockLogger = events.ComponentLogger(rt.Logger, "packetsock").With(slog.String("socket_id", psm.ID))
 		}
 		shared, err := newSharedPacketSocketWithLogger(psm.ID, rawSock, sockLogger)
 		if err != nil {
