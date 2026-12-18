@@ -1,6 +1,6 @@
-# CLI 命令参考、本地状态 IPC 与运维排障
+# CLI 命令参考、本地 IPC、热重载与运维排障
 
-本文档详述 `cwm` 全部子命令参数、机器可读输出格式、进程退出码、本机只读 Admin IPC、日志滚动机制以及常见运维排障方法。
+本文档详述 `cwm` 全部子命令参数、机器可读输出格式、进程退出码、本机认证 Admin IPC、配置热重载（`cwm reload` / `SIGHUP` / 文件监听）、结构化 `slog` 与自动脱敏、日志滚动机制以及常见运维排障方法。
 
 ---
 
@@ -47,7 +47,7 @@ cwm up <path>
 
 **`--format json` 实时事件流（JSON Lines）**：
 - 启动完成时输出 `{"type":"engine.started","time":"...","data":{"profile":"...","ipc_addr":"127.0.0.1:..."}}`
-- 运行期间每行输出一条 `RuntimeEvent`（如 `session.up`、`link.up`、`path.primary_changed`、`session.orphaned`、`session.down`、`services.updated`、`auth.rejected` 等）
+- 运行期间每行输出一条 `RuntimeEvent`（如 `session.up`、`link.up`、`path.primary_changed`、`session.orphaned`、`session.down`、`services.updated`、`auth.rejected`、`config.reloaded`、`config.reload_failed` 等）
 - 退出时输出 `{"type":"engine.stopped","time":"...","exit_code":0,"data":{...}}`
 
 ### 2.2 `cwm validate`
@@ -144,7 +144,7 @@ cwm bundle \
 要点：
 - 未指定 `--platforms` 时仅打包当前平台并复制当前运行中的 `cwm` 二进制。
 - 指定非当前平台时必须同时提供 `--binary-dir`，其中二进制命名须遵循 `cwm-<goos>-<goarch>[.exe]`。
-- 自动收集配置中全部 `FilePath` 资产（如 `.cwmkey`、TLS 证书），去重复制并改写 `profile.jsonc` 内路径为包内相对路径；`.cwmkey` / `.key` / `_key.pem` 资产在 POSIX 上自动设为 `0600` 权限，脚本与二进制自动设为 `0755`。
+- 自动收集配置中全部 `FilePath` 资产（如 `.cwmkey`、TLS 证书、`authorized_peers_file`、`wintun_dll`、外部进程二进制 `command`、WASM 模块 `wasm_file`），去重复制并改写 `profile.jsonc` 内路径为包内相对路径；`.cwmkey` / `.key` / `_key.pem` 资产在 POSIX 上自动设为 `0600` 权限，脚本与二进制自动设为 `0755`。
 
 ### 2.7 `cwm tool`
 
@@ -174,7 +174,7 @@ cwm tool auth.noise revoke --profile ./host.jsonc [--network default] --name Ali
 
 ### 2.8 `cwm status`
 
-通过本机只读 Admin IPC 查询正在运行的 `cwm` 实例：
+通过本机 Admin IPC 查询正在运行的 `cwm` 实例：
 
 ```bash
 # 单个实例时自动查询；多实例时列出 PID 并要求指定 --pid
@@ -185,26 +185,75 @@ cwm status --format json
 
 返回内容包括版本、启动时间、profile 路径、每个 Network 的本机身份、本地实际监听端点（`LocalEndpoints`）、已同步服务目录（`Catalog`）、活跃/孤儿会话、主备链路分配（`StreamPrimary`、`DatagramPrimary`、`Standby`）及每条链路的 `transport`、`EffectiveRemote`、`SRTT`、`Jitter`、`LossRate` 与 `Score`。
 
-### 2.9 `cwm version`
+### 2.9 `cwm reload`
+
+通过本机认证 Admin IPC（`POST /v1/reload`）向正在运行的 `cwm` 实例触发校验先行的配置热重载：
+
+```bash
+# 单个运行实例时自动触发；多实例时须指定 --pid
+cwm reload
+cwm reload --pid 41820
+cwm reload --pid 41820 --format json
+```
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--pid <pid>` | 指定目标实例 PID（存在多个运行中实例时必填，发现逻辑与 `cwm status` 一致） |
+| `--format text\|json` | 全局参数：`text` 打印人类可读变更摘要；`json` 直接输出 `ReloadResponse` 或 `ReloadErrorResponse` |
+
+**退出码语义**：
+- `0`：热重载成功提交（输出 `generation`、增删改/重启网络列表、踢出吊销对端数及日志级别是否变化）。
+- `2`：远端实例返回 HTTP `422` 配置七阶段静态校验或预检失败（打印精确行列号诊断，目标实例运行态保持 100% 不变），或本机存在多个实例但未指定 `--pid`。
+- `1`：本机无运行中实例、目标 PID 不存在、IPC 通信失败或远端返回 `409`/`500`/`501`。
+
+`--format json` 成功响应示例：
+
+```json
+{
+  "reloaded_at": "2026-12-18T05:30:00Z",
+  "summary": {
+    "generation": 2,
+    "reason": "ipc",
+    "networks_updated": ["default"],
+    "revoked_peers": ["n_..."],
+    "log_level_changed": true
+  }
+}
+```
+
+### 2.10 `cwm version`
 
 ```bash
 cwm version
 cwm version --format json
 ```
 
-输出版本号、Go 工具链版本、`GOOS/GOARCH` 及已注册插件总数。
+输出版本号、Go 工具链版本、`GOOS/GOARCH` 及已注册插件总数（标准构建为 `33`）。
 
 ---
 
-## 3. 本机只读状态 IPC（`cmd/cwm/adminipc`）
+## 3. 本机认证 Admin IPC（`cmd/cwm/adminipc`）
 
-Admin IPC 实现于 CLI 层（而非 `core/*`），仅暴露微内核的只读 `EngineRuntime.Snapshot()`，不提供任何写操作接口，也不暴露任何私钥材料。
+Admin IPC 实现于 CLI 层（而非 `core/*`），用于暴露微内核的只读状态快照 `EngineRuntime.Snapshot()` 与受控的校验先行热重载入口，绝不暴露任何私钥材料。
 
-- **监听地址**：当 `runtime.admin_ipc.enabled` 为 `true`（默认）时，绑定 `127.0.0.1:0`（随机本地回环端口）。
-- **鉴权方式**：每次启动生成 32 字节（64 位 hex）随机 Bearer Token，所有请求必须携带 `Authorization: Bearer <token>`（常数时间比对），且仅允许 `GET` 方法。
-- **接口路径**：
-  - `GET /v1/health` → `{"status":"ok"}`
-  - `GET /v1/status` → 序列化后的 `EngineSnapshot` JSON
+- **监听地址**：当 `runtime.admin_ipc.enabled` 为 `true`（默认）时，仅绑定 `127.0.0.1:0`（随机本地回环端口，不对外暴露）。
+- **鉴权方式**：每次启动生成 32 字节（64 位 hex）随机 Bearer Token，所有请求必须携带 `Authorization: Bearer <token>`（常数时间 `subtle.ConstantTimeCompare` 比对），令牌缺失或无效返回 HTTP `401 Unauthorized`。
+- **接口路径与方法约束**：
+  - `GET /v1/health` → `200 OK` + `{"status":"ok"}`（非 `GET` 返回 `405`）
+  - `GET /v1/status` → `200 OK` + 序列化后的 `EngineSnapshot` JSON（非 `GET` 返回 `405`）
+  - `POST /v1/reload` → 触发串行化的七阶段校验与热重载（默认请求超时 `15s`；非 `POST` 返回 `405`）
+- **`POST /v1/reload` 完整状态码约定**：
+
+| HTTP 状态码 | 含义 | 响应体 / 行为说明 |
+| :---: | :--- | :--- |
+| `200 OK` | 重载成功 | 返回 `ReloadResponse`（`reloaded_at` + `summary`），运行态已原子更新 |
+| `401 Unauthorized` | 鉴权失败 | 缺少或无效的 `Authorization: Bearer <token>`（记录 `Warn` 审计日志，不输出令牌明文） |
+| `405 Method Not Allowed` | HTTP 方法错误 | 对 `/v1/reload` 使用非 `POST`（或对 `/v1/health`、`/v1/status` 使用非 `GET`） |
+| `409 Conflict` | 重载冲突 | 实例正在关停或当前无法接受重载（`ErrReloadConflict` / `ErrClosed`） |
+| `422 Unprocessable Entity` | 配置校验或预检失败 | 返回 `ReloadErrorResponse`（`error` + 精确行列号 `diagnostics[]`），运行态**零改动** |
+| `500 Internal Server Error` | 运行时内部错误 | 非配置类的应用错误，返回 `ReloadErrorResponse` |
+| `501 Not Implemented` | 未启用热重载 | 实例启动时未挂载 `ReloadProvider` |
+
 - **发现文件**：原子写入 `<os.UserConfigDir()>/cwm/run/instance-<pid>.json`（目录权限 `0700`，文件权限 `0600`）：
   ```json
   {
@@ -215,26 +264,59 @@ Admin IPC 实现于 CLI 层（而非 `core/*`），仅暴露微内核的只读 `
     "started_at": "2026-12-18T01:40:00Z"
   }
   ```
-- **生命周期与清理**：正常退出时删除自身发现文件；`cwm status` 在发现阶段会核验 OS 进程存活性并探测 `/v1/health`，自动清理异常退出遗留的陈旧文件。
+- **生命周期与清理**：正常退出时删除自身发现文件；`cwm status` 与 `cwm reload` 在发现阶段会核验 OS 进程存活性并探测 `/v1/health`，自动清理异常退出遗留的陈旧文件。
 
 ---
 
-## 4. 日志与轮转
+## 4. 配置热重载运维（Hot-Reload）
 
-- **控制台日志**：通过标准库 `log/slog` 输出至 **stderr**，级别由 `runtime.console.level`（默认 `info`）或 `--log-level` 控制，支持 `text` / `json` / `auto` 格式。`text` 模式下面向用户的简明状态摘要输出到 stdout。
-- **文件日志**：配置 `runtime.log_file.path` 或 `--log-file` 后，以 JSON 格式写出完整结构化日志（默认 `debug` 级别）。文件大小达到 `max_size`（默认 `10MiB`）时自动轮转为 `.1` .. `.<max_files-1>`（默认保留 `5` 个文件）。
-- **敏感信息保护**：所有 `SecretString` 字段在 `slog` 输出中均为 `"[REDACTED]"`；`.cwmkey` 私钥内容绝不进入日志。
+ConnectWithMe 支持在不重启进程、不中断既有健康连接的前提下在线更新配置，所有重载均由 `EngineRuntime` 内部互斥锁（`reloadMu`）串行执行，并遵循**“七阶段校验与预装配先行、失败原子回滚、成功无损提交”**原则。
+
+### 4.1 三种触发方式
+
+| 触发方式 | 平台支持 | 触发机制与说明 |
+| :--- | :--- | :--- |
+| **`cwm reload` / `POST /v1/reload`** | Linux / macOS / Windows | 同步返回结构化变更摘要或 HTTP `422` 精确行列号诊断，推荐用于脚本与人工变更确认（`reason: "ipc"`） |
+| **POSIX `SIGHUP`** | Linux / macOS | `kill -HUP <pid>` 异步触发重载（带缓冲合并信号风暴，绝不阻塞 `SIGINT`/`SIGTERM` 优雅退出；Windows 下静默无操作，`reason: "sighup"`） |
+| **纯 Go 文件监听（`runtime.reload.watch`）** | Linux / macOS / Windows | 在配置中将 `runtime.reload.watch` 设为 `true`（`watch_interval` 默认 `2s`/最小 `200ms`，`debounce` 默认 `500ms`/最小 `50ms`），通过 SHA-256 内容哈希轮询自动监测变更并在防抖窗口稳定后触发重载（`reason: "watch"`） |
+
+> **文件监听自动覆盖范围**：基于 `LoadResult.WatchFiles()`，除主 `profile.jsonc` 外，还自动监测所有本地 `extends` 模板、`--param-file` 参数文件，以及配置中全部 `schema.FilePath` 引用资产（如 `authorized_peers_file`、`key_file`、TLS `cert_file`/`key_file`、Bridge 可执行文件与 `.wasm` 模块），并自动排除 `runtime.log_file.path` 与 `builtin:*`。因采用内容哈希轮询而非 `fsnotify`，天然免疫 `vim`/VSCode/原子 `rename` 换 inode 问题，在 Docker 挂载卷与三平台下表现完全一致。
+
+### 4.2 生效范围与即时吊销行为
+
+- **授权变更与即时踢出**：每次重载始终重读 `auth.noise`（含外部 `authorized_peers_file`）。对被删除或 `disabled: true` 的成员，微内核在同一次重载事务内尽力发送 `going_away{"reason":"revoked"}`（最长等待 `500ms`），随后立即关闭其会话与物理链路、清理其发布的候选与服务，并向仍存活的授权对端广播最新名册（`< 1s` 内完成），**同时保持其他未吊销成员的 TCP/UDP 转发连接零中断**；若本节点 `key_file` 导致本机 `NodeID` 改变，则自动升级为该网络的完整重启。
+- **规则与日志级别实时生效**：`decorator.ip_acl`、`decorator.proxy_protocol`、`decorator.http_forwarded`、`decorator.tls`、`discovery.static`、`path.quality_hysteresis`、`outbound.direct`/`socks5` 均原地原子生效；`runtime.console.level`（若启动时未通过 `--log-level` 强制覆盖）与 `runtime.log_file.level` 通过无锁 `DynamicLevel` 即刻生效。
+- **零中断原则**：未发生变化的网络、入站监听器、服务转发与健康会话均保持原实例不动；配置出错时拒绝重载并记录 `Warn` 诊断日志与 `EventConfigReloadFailed` 事件。
 
 ---
 
-## 5. 常见运维排障
+## 5. 结构化日志（`slog`）、自动脱敏与轮转
+
+ConnectWithMe 全仓库内核与 33 个插件均基于标准库 `log/slog` 与 `core/events` 公共基础设施输出结构化日志：
+
+- **双输出与无锁动态级别**：
+  - **控制台日志**：输出至 **stderr**，级别由 `runtime.console.level`（默认 `info`）或 `--log-level` 控制，支持 `text` / `json` / `auto` 格式。`text` 模式下面向用户的简明状态摘要输出到 stdout；`--format json` 时 stdout 保持纯净 JSON / JSON Lines。
+  - **文件日志**：配置 `runtime.log_file.path` 或 `--log-file` 后，以 JSON 格式写出完整结构化日志（默认 `debug` 级别），经 `events.RotatingFileWriter` 在达到 `max_size`（默认 `10MiB`）时自动轮转为 `.1` .. `.<max_files-1>`（默认保留 `5` 个文件）。
+  - 控制台与文件日志分别绑定独立的 `events.DynamicLevel`，支持热重载期间实时调整日志级别而无需重启。
+- **规范属性与上下文传播**：所有日志统一使用 `snake_case` 属性键。微内核自动为引擎、网络、控制面、连接管理器、共享套接字与插件绑定 `component`、`network_id`、`plugin_type`、`plugin_id`（无重复 `network_id`），关键事件附带 `peer`、`session_id`、`link_id`、`remote`、`rtt_ms`、`loss_rate`、`score`、`err` 等诊断字段。
+- **热路径限频（`RateLimiter`）**：对共享数据报套接字队列溢出、未匹配 UDP 包丢弃、重放洪水等高频热路径日志，默认采用 `10s` 限频窗口并附带 `suppressed` 聚合计数，避免攻击流量打爆磁盘。
+- **纵深防御凭据脱敏（铁律五）**：
+  - 所有日志输出管线最外层均包裹 `events.NewRedactingHandler`，自动将命中敏感键名（不区分大小写且归一化 `-`/`_`：`private_key`、`priv_key`、`privatekey`、`privkey`、`password`、`passwd`、`secret`、`token`、`authorization`、`bearer`、`api_key`、`apikey`、`credential`，以及 map / HTTP Header 中的 `cookie`、`set-cookie`、`proxy-authorization`）的属性值、嵌套分组与映射值替换为 `"[REDACTED]"`。
+  - 显式保留排障必需的白名单非敏感键：`public_key`、`pub_key`、`pubkey`、`key_file`、`key_path`、`cert_file`、`cert_path`。
+  - 所有配置敏感字段使用 `schema.SecretString`（实现 `slog.LogValuer` 恒定输出 `"[REDACTED]"`）；X25519 私钥、Noise 会话密钥、SOCKS5 密码、Admin IPC Bearer Token 与 `secret: true` 参数在任何日志级别（含 `debug`）与 IPC 输出中均**零出现**。
+
+---
+
+## 6. 常见运维排障
 
 | 现象 / 退出码 | 常见原因 | 排查与解决方式 |
 | :--- | :--- | :--- |
 | 退出码 `2`，提示 `property '...' is not allowed` | 配置字段拼写错误或将插件私有字段写到了信封外层 | 运行 `cwm validate --profile <file>` 查看精确行列号与 `did you mean` 提示；核对所有插件参数位于 `config` 内 |
 | 退出码 `2`，提示相对路径找不到密钥文件 | 误以为相对路径基于当前工作目录 | `FilePath` 相对路径始终以**顶层 `--profile` 文件所在目录**为基准，修正相对路径或使用绝对路径 |
 | 退出码 `2`，提示 `ws max_message_bytes ...` 语义错误 | `transport.ws` 的 `max_message_bytes` 小于 `mux.max_stream_frame_payload + 41` | 增大 `max_message_bytes`（默认 `65535`）或调小 `max_stream_frame_payload`（默认 `16384`） |
-| 退出码 `4`，提示“房主拒绝了你的密钥（未授权）” | 客户端公钥未加入房主 `authorized_peers` 或已被 `revoke` 禁用 | 使用 stderr 打印的公钥，在房主端执行 `cwm tool auth.noise authorize ...` 或检查 `disabled` 字段 |
+| 退出码 `3`，提示需要系统特权 | Profile 中启用了声明 `RequiresPrivilege: true` 的插件（如 `service.tun`），但当前非管理员/Root | 以 `sudo` / 管理员终端运行，或移除/禁用 `service.tun` 以恢复默认免提权模式；Windows 使用 `service.tun` 时还需确保 `wintun.dll` 可访问 |
+| 退出码 `4`，提示“房主拒绝了你的密钥（未授权）” | 客户端公钥未加入房主 `authorized_peers` 或已被 `revoke` 禁用 | 使用 stderr 打印的公钥，在房主端执行 `cwm tool auth.noise authorize ...` 后运行 `cwm reload` 立即生效，或检查 `disabled` 字段 |
+| `cwm reload` 退出码 `2`（HTTP `422`） | 修改后的 profile 或外部引用文件未通过七阶段校验或预装配 | 根据 stderr/JSON 输出的行列号与 `diagnostics` 修正配置后重试；原运行中实例不受任何影响 |
 | 客户端连上房主但提示 `auth_mismatch` / `mux_mismatch` | 两端配置的 `auth` 插件类型或 `mux` 协议版本不一致 | 核对两端 `auth.type` 与 `mux.type` 是否一致 |
 | 经反代/转发器接入立即断开 | 前跳 IP 不在 `decorator.proxy_protocol` 的 `trusted_cidrs` 内，或上游未开启 PROXY Protocol | 确认转发器实际连向 CWM 的源 IP 命中 `trusted_cidrs`，并在上游开启 PROXY v1/v2（或将 `require_header` 设为 `false`） |
 | `outbound.socks5` 创建 `packet_sockets` 失败 | SOCKS5 服务端不支持 `UDP ASSOCIATE` | 检查服务端 UDP 代理配置，或仅对 TCP 候选走 SOCKS5、将 `packet_sockets` 留在 `outbound.direct` |
