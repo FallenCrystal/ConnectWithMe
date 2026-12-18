@@ -48,14 +48,6 @@ func init() {
 	})
 }
 
-type jsonConnectorDialer interface {
-	DialConnectorJSON(ctx context.Context, handlerType string, target model.NodeID, specJSON, localOptionsJSON json.RawMessage) (contract.RawLink, error)
-}
-
-type packetSocketWriter interface {
-	WriteTo(p []byte, to contract.PacketAddr) (int, error)
-}
-
 type punchSignal struct {
 	Type        string   `json:"type"`
 	PunchID     string   `json:"punch_id"`
@@ -93,7 +85,7 @@ type Plugin struct {
 	runCtx      context.Context
 	cancel      context.CancelFunc
 	sock        contract.SharedPacketSocket
-	primeWriter packetSocketWriter
+	primeWriter contract.PacketSocketWriter
 	primeSub    contract.PacketSubscription
 	unregSig    func()
 	unsubEv     func()
@@ -233,11 +225,11 @@ func (p *Plugin) Start(ctx context.Context) error {
 		return fmt.Errorf("discovery.udp_punch: shared packet socket %q not found", cfg.Socket)
 	}
 
-	// Prefer direct SharedPacketSocket.WriteTo when supported by the runtime (PacketSocketWriter),
+	// Prefer direct SharedPacketSocket.WriteTo when supported by the runtime (contract.PacketSocketWriter),
 	// falling back to a never-matching write subscription so zero inbound packets are diverted.
-	var primeWriter packetSocketWriter
+	var primeWriter contract.PacketSocketWriter
 	var primeSub contract.PacketSubscription
-	if w, ok := sock.(packetSocketWriter); ok {
+	if w, ok := sock.(contract.PacketSocketWriter); ok {
 		primeWriter = w
 	} else {
 		sub, err := sock.Subscribe(instID+":prime", primeWriteSubPriority, func([]byte, contract.PacketAddr) bool {
@@ -1379,7 +1371,7 @@ func (p *Plugin) exchangeProposalSingle(
 
 // --- Shared Socket Priming & transport.udp Dialing ---
 
-func (p *Plugin) borrowSocketWriter(h contract.NetworkHost, socketID string) (contract.SharedPacketSocket, packetSocketWriter, func(), error) {
+func (p *Plugin) borrowSocketWriter(h contract.NetworkHost, socketID string) (contract.SharedPacketSocket, contract.PacketSocketWriter, func(), error) {
 	p.mu.Lock()
 	if socketID == p.cfg.Socket && p.sock != nil && p.primeWriter != nil {
 		sock, writer := p.sock, p.primeWriter
@@ -1396,7 +1388,7 @@ func (p *Plugin) borrowSocketWriter(h contract.NetworkHost, socketID string) (co
 	if !ok || sock == nil {
 		return nil, nil, nil, fmt.Errorf("discovery.udp_punch: shared packet socket %q not found", socketID)
 	}
-	if w, ok := sock.(packetSocketWriter); ok {
+	if w, ok := sock.(contract.PacketSocketWriter); ok {
 		return sock, w, func() {}, nil
 	}
 	sub, err := sock.Subscribe(instID+":prime:"+socketID, primeWriteSubPriority, func([]byte, contract.PacketAddr) bool {
@@ -1408,7 +1400,7 @@ func (p *Plugin) borrowSocketWriter(h contract.NetworkHost, socketID string) (co
 	return sock, sub, func() { _ = sub.Close() }, nil
 }
 
-func (p *Plugin) emitPrimeOnce(sock contract.SharedPacketSocket, writer packetSocketWriter, addrs []string, deny schema.CIDRList) {
+func (p *Plugin) emitPrimeOnce(sock contract.SharedPacketSocket, writer contract.PacketSocketWriter, addrs []string, deny schema.CIDRList) {
 	if sock == nil || writer == nil || len(addrs) == 0 {
 		return
 	}
@@ -1429,7 +1421,7 @@ func (p *Plugin) emitPrimeOnce(sock contract.SharedPacketSocket, writer packetSo
 func (p *Plugin) emitPrimeBurst(
 	ctx context.Context,
 	sock contract.SharedPacketSocket,
-	writer packetSocketWriter,
+	writer contract.PacketSocketWriter,
 	addrs []string,
 	deny schema.CIDRList,
 	count int,
@@ -1483,9 +1475,9 @@ func (p *Plugin) dialTransportUDP(
 		return nil, err
 	}
 
-	// Prefer NetworkHost's JSONConnectorDialer when implemented (uses the engine's registry
+	// Prefer NetworkHost's contract.JSONConnectorDialer when implemented (uses the engine's registry
 	// directly without cross-plugin imports).
-	if dialer, ok := h.(jsonConnectorDialer); ok {
+	if dialer, ok := h.(contract.JSONConnectorDialer); ok {
 		return dialer.DialConnectorJSON(ctx, transportUDPType, target, specJSON, localJSON)
 	}
 

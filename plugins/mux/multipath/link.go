@@ -206,9 +206,12 @@ func (l *link) kcpLoop() {
 		case <-l.ctx.Done():
 			return
 		case <-ticker.C:
-			out := l.kcp.update()
+			out, deadlink := l.kcp.updateWithState()
 			if len(out) > 0 {
 				l.enqueueARQSegments(out)
+			}
+			if deadlink {
+				l.mux.logKCPDebug(time.Now(), "multipath kcp arq deadlink state reached", l.id, nil)
 			}
 		}
 	}
@@ -284,6 +287,7 @@ func (l *link) enqueueReliable(buf *model.Buffer) bool {
 	}
 	out, err := l.kcp.sendL2Frame(buf)
 	if err != nil {
+		l.mux.logKCPDebug(time.Now(), "multipath kcp arq send failed", l.id, err)
 		return false
 	}
 	l.enqueueARQSegments(out)
@@ -307,6 +311,7 @@ func (l *link) enqueueDatagram(buf *model.Buffer) bool {
 	if queued >= l.datagramQueueLimit {
 		l.sendMu.Unlock()
 		buf.Release()
+		l.mux.logHotPathDrop(time.Now(), "datagram_send_queue_full", l.id, 0)
 		return false
 	}
 	l.txFrames.Add(1)

@@ -186,15 +186,21 @@ func (p *kcpPipe) input(arqPayload []byte) (outFrames []*model.Buffer, inFrames 
 }
 
 func (p *kcpPipe) update() []*model.Buffer {
+	out, _ := p.updateWithState()
+	return out
+}
+
+func (p *kcpPipe) updateWithState() ([]*model.Buffer, bool) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	p.kcp.Update()
 	out := p.takePendingOutLocked()
+	deadlink := p.kcp.State() != 0
 	p.mu.Unlock()
-	return out
+	return out, deadlink
 }
 
 func (p *kcpPipe) waitSnd() int {

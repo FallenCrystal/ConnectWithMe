@@ -9,9 +9,11 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ConnectWithMe/core/contract"
+	"ConnectWithMe/core/events"
 	"ConnectWithMe/core/model"
 )
 
@@ -92,7 +94,10 @@ func (fallbackPolicy) Evaluate(_ time.Time, links []contract.LinkMetricsSnapshot
 // MultipathMux implements contract.SessionMuxPlugin and contract.Provisioner for mux.multipath.
 type MultipathMux struct {
 	cfg             Config
-	logger          *slog.Logger
+	logger          atomic.Pointer[slog.Logger]
+	peerNodeID      atomic.Pointer[model.NodeID]
+	dropLogLimiter  *events.RateLimiter
+	kcpLogLimiter   *events.RateLimiter
 	binding         contract.SessionBinding
 	policy          contract.PathPolicyPlugin
 	minProbeSamples int
@@ -114,13 +119,72 @@ type MultipathMux struct {
 
 // New creates a new unprovisioned MultipathMux with default Config.
 func New() *MultipathMux {
-	return &MultipathMux{
+	m := &MultipathMux{
 		cfg:             *NewConfig(),
-		logger:          slog.Default(),
+		dropLogLimiter:  events.NewRateLimiter(events.DefaultRateLimitInterval),
+		kcpLogLimiter:   events.NewRateLimiter(events.DefaultRateLimitInterval),
 		minProbeSamples: defaultMinProbeSamples,
 		closedCh:        make(chan struct{}),
 		links:           make(map[model.LinkID]*link),
 		channels:        make(map[model.ChannelID]*multipathChannel),
+	}
+	m.logger.Store(slog.Default())
+	return m
+}
+
+func (m *MultipathMux) log() *slog.Logger {
+	if l := m.logger.Load(); l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
+func (m *MultipathMux) peerID() model.NodeID {
+	if p := m.peerNodeID.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func linkDirectionString(d model.LinkDirection) string {
+	switch d {
+	case model.DirectionInbound:
+		return "inbound"
+	case model.DirectionOutbound:
+		return "outbound"
+	default:
+		return "unknown"
+	}
+}
+
+func (m *MultipathMux) logHotPathDrop(now time.Time, reason string, linkID model.LinkID, channelID model.ChannelID) {
+	if emit, sup := m.dropLogLimiter.Allow(now); emit {
+		args := []any{
+			"peer", m.peerID(),
+			"reason", reason,
+			"suppressed", sup,
+		}
+		if linkID != 0 {
+			args = append(args, "link_id", linkID)
+		}
+		if channelID != 0 {
+			args = append(args, "channel_id", channelID)
+		}
+		m.log().Debug("multipath dropped frame", args...)
+	}
+}
+
+func (m *MultipathMux) logKCPDebug(now time.Time, msg string, linkID model.LinkID, err error) {
+	if emit, sup := m.kcpLogLimiter.Allow(now); emit {
+		args := []any{
+			"peer", m.peerID(),
+			"link_id", linkID,
+			"suppressed", sup,
+		}
+		if err != nil {
+			args = append(args, "err", err)
+		}
+		m.log().Debug(msg, args...)
 	}
 }
 
@@ -152,7 +216,7 @@ func (m *MultipathMux) Provision(ctx contract.ProvisionContext, rawCfg any) erro
 	m.mu.Lock()
 	m.cfg = cfg
 	if ctx.Logger != nil {
-		m.logger = ctx.Logger
+		m.logger.Store(ctx.Logger)
 	}
 	m.mu.Unlock()
 	return nil
@@ -170,6 +234,8 @@ func (m *MultipathMux) BindSession(b contract.SessionBinding) (contract.Channel,
 	}
 	m.bound = true
 	m.binding = b
+	peerCopy := b.Peer.NodeID
+	m.peerNodeID.Store(&peerCopy)
 	if b.Policy != nil {
 		m.policy = b.Policy
 	} else {
@@ -196,6 +262,11 @@ func (m *MultipathMux) BindSession(b contract.SessionBinding) (contract.Channel,
 
 	m.evalWG.Add(1)
 	go m.evalAndProbeLoop()
+	m.log().Info("multipath session opened",
+		"peer", b.Peer.NodeID,
+		"initiator", b.IsInitiator,
+		"min_probe_samples", m.minProbeSamples,
+	)
 	return m.control, nil
 }
 
@@ -211,13 +282,27 @@ func (m *MultipathMux) AddLink(h contract.MuxLinkHandle) error {
 	if reliable {
 		req := m.cfg.MaxStreamFramePayload + streamDataHdrSize
 		if maxFrame < req {
-			return fmt.Errorf("%w: reliable link max frame %d < required %d", contract.ErrFrameTooLarge, maxFrame, req)
+			err := fmt.Errorf("%w: reliable link max frame %d < required %d", contract.ErrFrameTooLarge, maxFrame, req)
+			m.log().Warn("multipath rejected link in AddLink",
+				"peer", m.peerID(),
+				"link_id", h.ID,
+				"max_frame_bytes", maxFrame,
+				"err", err,
+			)
+			return err
 		}
 	} else {
 		var err error
 		kp, err = newKCPPipe(maxFrame, m.cfg.ARQWindowPackets)
 		if err != nil {
-			return fmt.Errorf("%w: %v", contract.ErrFrameTooLarge, err)
+			wrapErr := fmt.Errorf("%w: %v", contract.ErrFrameTooLarge, err)
+			m.log().Warn("multipath rejected unreliable link in AddLink",
+				"peer", m.peerID(),
+				"link_id", h.ID,
+				"max_frame_bytes", maxFrame,
+				"err", wrapErr,
+			)
+			return wrapErr
 		}
 	}
 
@@ -240,17 +325,39 @@ func (m *MultipathMux) AddLink(h contract.MuxLinkHandle) error {
 	}
 	l := newLink(m, h, reliable, kp, now)
 	m.links[h.ID] = l
+	linkCount := len(m.links)
 	actions := m.evaluateLocked(now)
+	// Start link loops BEFORE releasing m.mu so l.wg.Add(...) always happens-before
+	// any concurrent Close() or RemoveLink() observes l in m.links and calls l.wg.Wait().
+	l.startLoops()
 	m.mu.Unlock()
 
-	l.startLoops()
+	m.log().Info("multipath link attached",
+		"peer", m.peerID(),
+		"link_id", h.ID,
+		"direction", linkDirectionString(h.Meta.Direction()),
+		"remote", h.Meta.EffectiveRemote().String(),
+		"reliable", reliable,
+		"max_frame_bytes", maxFrame,
+		"links", linkCount,
+	)
+	if !reliable && kp != nil {
+		m.log().Debug("multipath kcp arq initialized",
+			"peer", m.peerID(),
+			"link_id", h.ID,
+			"kcp_mtu", kp.mtu,
+			"kcp_mss", kp.mss,
+			"arq_window_packets", m.cfg.ARQWindowPackets,
+		)
+	}
+
 	l.sendPingNow(now)
 	m.runPostEvalActions(actions)
 	return nil
 }
 
 // RemoveLink removes a link from the session, migrating any unacked frames.
-func (m *MultipathMux) RemoveLink(id model.LinkID, _ error) {
+func (m *MultipathMux) RemoveLink(id model.LinkID, reason error) {
 	now := time.Now()
 
 	m.mu.Lock()
@@ -265,14 +372,46 @@ func (m *MultipathMux) RemoveLink(id model.LinkID, _ error) {
 	l.stateMu.Unlock()
 
 	actions := m.evaluateLocked(now)
-	m.migrateLinkFramesLocked(id, m.decision.StreamPrimary)
-	empty := len(m.links) == 0 && !m.closed
+	migrated := m.migrateLinkFramesLocked(id, m.decision.StreamPrimary)
+	targetPrimary := m.decision.StreamPrimary
+	remaining := len(m.links)
+	empty := remaining == 0 && !m.closed
 	onState := m.binding.OnLinkState
 	onEmpty := m.binding.OnEmpty
 	m.mu.Unlock()
 
+	var pendingKCP int
+	if !l.reliable && l.kcp != nil {
+		pendingKCP = l.kcp.waitSnd()
+	}
 	l.shutdown(true)
 	l.wg.Wait()
+
+	reasonStr := "removed"
+	if reason != nil {
+		reasonStr = reason.Error()
+	}
+	m.log().Info("multipath link detached",
+		"peer", m.peerID(),
+		"link_id", id,
+		"reason", reasonStr,
+		"remaining_links", remaining,
+	)
+	if migrated > 0 {
+		m.log().Debug("multipath migrated unacked frames",
+			"peer", m.peerID(),
+			"from_link_id", id,
+			"to_link_id", targetPrimary,
+			"frames", migrated,
+		)
+	}
+	if !l.reliable && pendingKCP > 0 {
+		m.log().Debug("multipath kcp arq closed with pending segments",
+			"peer", m.peerID(),
+			"link_id", id,
+			"wait_snd", pendingKCP,
+		)
+	}
 
 	m.runPostEvalActions(actions)
 	if onState != nil {
@@ -344,7 +483,14 @@ func (m *MultipathMux) OpenChannel(ctx context.Context, spec contract.ChannelOpe
 		return nil, errors.New("mux.multipath: session not bound")
 	}
 	if m.businessChannelCountLocked() >= m.cfg.MaxConcurrentChannels {
+		limit := m.cfg.MaxConcurrentChannels
 		m.mu.Unlock()
+		m.log().Warn("multipath rejected outbound channel open",
+			"peer", m.peerID(),
+			"service_id", spec.ServiceID,
+			"code", "busy",
+			"max_concurrent_channels", limit,
+		)
 		return nil, errors.New("mux.multipath: max_concurrent_channels reached")
 	}
 
@@ -378,8 +524,20 @@ func (m *MultipathMux) OpenChannel(ctx context.Context, spec contract.ChannelOpe
 		if ctx.Err() != nil {
 			m.sendControlChanReset(id, resetCodeCancelled)
 		}
+		m.log().Debug("multipath outbound channel open failed",
+			"peer", m.peerID(),
+			"channel_id", id,
+			"service_id", spec.ServiceID,
+			"err", err,
+		)
 		return nil, err
 	}
+	m.log().Debug("multipath channel opened",
+		"peer", m.peerID(),
+		"channel_id", id,
+		"service_id", spec.ServiceID,
+		"delivery", spec.Delivery,
+	)
 	return ch, nil
 }
 
@@ -401,6 +559,7 @@ func (m *MultipathMux) SendExtDatagram(id model.ExtFrameID, payload *model.Buffe
 
 	if dl == nil {
 		payload.Release()
+		m.logHotPathDrop(time.Now(), "no_datagram_primary_ext", 0, 0)
 		return nil
 	}
 
@@ -448,6 +607,12 @@ func (m *MultipathMux) Close(reason error) error {
 		for _, l := range links {
 			l.wg.Wait()
 		}
+		m.log().Info("multipath session closed",
+			"peer", m.peerID(),
+			"links", len(links),
+			"channels", len(chans),
+			"reason", reason.Error(),
+		)
 	})
 	return nil
 }
@@ -513,6 +678,21 @@ func (m *MultipathMux) countInFlightByLinkLocked() map[model.LinkID]int {
 	return counts
 }
 
+type primaryLogMetrics struct {
+	streamPrimary   model.LinkID
+	datagramPrimary model.LinkID
+	rttMs           float64
+	jitterMs        float64
+	lossRate        float64
+	score           float64
+}
+
+type migrationLogEvent struct {
+	fromLinkID model.LinkID
+	toLinkID   model.LinkID
+	frames     int
+}
+
 type postEvalActions struct {
 	stateChanges   []linkStateEvent
 	pruneFinish    []*link
@@ -520,6 +700,8 @@ type postEvalActions struct {
 	remoteDead     []*link
 	onEmpty        bool
 	primaryChanged *contract.PathDecision
+	primaryMetrics *primaryLogMetrics
+	migrations     []migrationLogEvent
 }
 
 type linkStateEvent struct {
@@ -582,7 +764,9 @@ func (m *MultipathMux) evaluateLocked(now time.Time) postEvalActions {
 	// and emit updated STREAM_ACK for zero-window failover safety.
 	if newStreamPrimary != 0 {
 		if prevStreamPrimary == 0 {
-			m.migrateLinkFramesLocked(0, newStreamPrimary)
+			if migrated := m.migrateLinkFramesLocked(0, newStreamPrimary); migrated > 0 {
+				actions.migrations = append(actions.migrations, migrationLogEvent{fromLinkID: 0, toLinkID: newStreamPrimary, frames: migrated})
+			}
 		} else {
 			for id, l := range m.links {
 				l.stateMu.Lock()
@@ -590,10 +774,14 @@ func (m *MultipathMux) evaluateLocked(now time.Time) postEvalActions {
 				remGoaway := l.remoteGoaway
 				l.stateMu.Unlock()
 				if st == contract.LinkSuspect || st == contract.LinkDead || (st == contract.LinkDraining && remGoaway) {
-					m.migrateLinkFramesLocked(id, newStreamPrimary)
+					if migrated := m.migrateLinkFramesLocked(id, newStreamPrimary); migrated > 0 {
+						actions.migrations = append(actions.migrations, migrationLogEvent{fromLinkID: id, toLinkID: newStreamPrimary, frames: migrated})
+					}
 				}
 			}
-			m.migrateOrphanedFramesLocked(newStreamPrimary)
+			if migrated := m.migrateOrphanedFramesLocked(newStreamPrimary); migrated > 0 {
+				actions.migrations = append(actions.migrations, migrationLogEvent{fromLinkID: 0, toLinkID: newStreamPrimary, frames: migrated})
+			}
 		}
 		if newStreamPrimary != prevStreamPrimary {
 			m.emitFailoverAcksLocked(newStreamPrimary)
@@ -652,6 +840,22 @@ func (m *MultipathMux) evaluateLocked(now time.Time) postEvalActions {
 	if m.decision.StreamPrimary != prevStreamPrimary || m.decision.DatagramPrimary != prevDatagramPrimary {
 		cp := clonePathDecision(m.decision)
 		actions.primaryChanged = &cp
+		pm := &primaryLogMetrics{
+			streamPrimary:   cp.StreamPrimary,
+			datagramPrimary: cp.DatagramPrimary,
+		}
+		primaryLinkID := cp.StreamPrimary
+		if primaryLinkID == 0 {
+			primaryLinkID = cp.DatagramPrimary
+		}
+		if pl := m.links[primaryLinkID]; pl != nil {
+			snap := pl.snapshot(0)
+			pm.rttMs = float64(snap.SmoothedRTT) / float64(time.Millisecond)
+			pm.jitterMs = float64(snap.RTTJitter) / float64(time.Millisecond)
+			pm.lossRate = snap.LossRate
+			pm.score = snap.Score
+		}
+		actions.primaryMetrics = pm
 	}
 
 	return actions
@@ -685,7 +889,7 @@ func (m *MultipathMux) evaluateSimpleLocked(now time.Time) postEvalActions {
 // migrateLinkFramesLocked resends unacked frames belonging to failedLinkID onto targetPrimary.
 // If failedLinkID == 0, ALL unacked frames across all reliable channels are resent (Orphaned recovery).
 // Caller MUST hold m.mu.
-func (m *MultipathMux) migrateLinkFramesLocked(failedLinkID, targetPrimary model.LinkID) {
+func (m *MultipathMux) migrateLinkFramesLocked(failedLinkID, targetPrimary model.LinkID) int {
 	var targetLink *link
 	if targetPrimary != 0 {
 		targetLink = m.links[targetPrimary]
@@ -694,6 +898,7 @@ func (m *MultipathMux) migrateLinkFramesLocked(failedLinkID, targetPrimary model
 		}
 	}
 
+	migrated := 0
 	for _, ch := range m.channels {
 		if ch.isUnreliable {
 			continue
@@ -712,19 +917,23 @@ func (m *MultipathMux) migrateLinkFramesLocked(failedLinkID, targetPrimary model
 			dup := e.frame.Retain()
 			if !targetLink.enqueueReliable(dup) {
 				e.sentOn = 0
+			} else {
+				migrated++
 			}
 		}
 		ch.sendMu.Unlock()
 	}
+	return migrated
 }
 
 // migrateOrphanedFramesLocked resends any unacked frames whose sentOn link is 0 or no longer in m.links.
 // Caller MUST hold m.mu.
-func (m *MultipathMux) migrateOrphanedFramesLocked(targetPrimary model.LinkID) {
+func (m *MultipathMux) migrateOrphanedFramesLocked(targetPrimary model.LinkID) int {
 	targetLink := m.links[targetPrimary]
 	if targetLink == nil {
-		return
+		return 0
 	}
+	migrated := 0
 	for _, ch := range m.channels {
 		if ch.isUnreliable {
 			continue
@@ -741,10 +950,13 @@ func (m *MultipathMux) migrateOrphanedFramesLocked(targetPrimary model.LinkID) {
 			dup := e.frame.Retain()
 			if !targetLink.enqueueReliable(dup) {
 				e.sentOn = 0
+			} else {
+				migrated++
 			}
 		}
 		ch.sendMu.Unlock()
 	}
+	return migrated
 }
 
 func (m *MultipathMux) emitFailoverAcksLocked(targetPrimary model.LinkID) {
@@ -765,16 +977,39 @@ func (m *MultipathMux) runPostEvalActions(actions postEvalActions) {
 	onPrune := m.binding.OnLinkPrune
 	onPrimaryChanged := m.binding.OnPrimaryChanged
 	onEmpty := m.binding.OnEmpty
+	peer := m.peerID()
+	logger := m.log()
 
 	for _, ev := range actions.stateChanges {
+		logger.Debug("multipath link state changed",
+			"peer", peer,
+			"link_id", ev.id,
+			"state", ev.st.String(),
+		)
 		if onState != nil {
 			onState(ev.id, ev.st)
 		}
 	}
+	for _, mig := range actions.migrations {
+		logger.Debug("multipath migrated unacked frames",
+			"peer", peer,
+			"from_link_id", mig.fromLinkID,
+			"to_link_id", mig.toLinkID,
+			"frames", mig.frames,
+		)
+	}
 	for _, l := range actions.pruneFinish {
+		logger.Debug("multipath outbound link pruned",
+			"peer", peer,
+			"link_id", l.id,
+		)
 		m.finishPruneLink(l, onPrune)
 	}
 	for _, l := range actions.remoteDead {
+		logger.Debug("multipath remote draining link timed out",
+			"peer", peer,
+			"link_id", l.id,
+		)
 		l.shutdown(true)
 		l.wg.Wait()
 		if onState != nil {
@@ -782,14 +1017,40 @@ func (m *MultipathMux) runPostEvalActions(actions postEvalActions) {
 		}
 	}
 	for _, l := range actions.deadLinks {
+		logger.Debug("multipath link timed out dead",
+			"peer", peer,
+			"link_id", l.id,
+			"state", contract.LinkDead.String(),
+		)
 		l.shutdown(true)
 		l.wg.Wait()
 		if onState != nil {
 			onState(l.id, contract.LinkDead)
 		}
 	}
-	if actions.primaryChanged != nil && onPrimaryChanged != nil {
-		onPrimaryChanged(*actions.primaryChanged)
+	if actions.primaryChanged != nil {
+		if pm := actions.primaryMetrics; pm != nil {
+			logger.Info("multipath primary path switched",
+				"peer", peer,
+				"stream_primary", pm.streamPrimary,
+				"datagram_primary", pm.datagramPrimary,
+				"rtt_ms", pm.rttMs,
+				"jitter_ms", pm.jitterMs,
+				"loss_rate", pm.lossRate,
+				"score", pm.score,
+			)
+		} else {
+			logger.Info("multipath primary path switched",
+				"peer", peer,
+				"stream_primary", actions.primaryChanged.StreamPrimary,
+				"datagram_primary", actions.primaryChanged.DatagramPrimary,
+				"rtt_ms", 0.0,
+				"loss_rate", 0.0,
+			)
+		}
+		if onPrimaryChanged != nil {
+			onPrimaryChanged(*actions.primaryChanged)
+		}
 	}
 	if actions.onEmpty && onEmpty != nil {
 		onEmpty()
@@ -893,11 +1154,15 @@ func (m *MultipathMux) onPeriodicTick(now time.Time) {
 		}
 		if sub.primaryChanged != nil {
 			actions.primaryChanged = sub.primaryChanged
+			actions.primaryMetrics = sub.primaryMetrics
 		}
+		actions.migrations = append(actions.migrations, sub.migrations...)
 	}
 
 	for _, id := range deadIDs {
-		m.migrateLinkFramesLocked(id, m.decision.StreamPrimary)
+		if migrated := m.migrateLinkFramesLocked(id, m.decision.StreamPrimary); migrated > 0 {
+			actions.migrations = append(actions.migrations, migrationLogEvent{fromLinkID: id, toLinkID: m.decision.StreamPrimary, frames: migrated})
+		}
 	}
 	if len(deadIDs) > 0 && len(m.links) == 0 {
 		prevSP := m.decision.StreamPrimary
@@ -908,6 +1173,7 @@ func (m *MultipathMux) onPeriodicTick(now time.Time) {
 		if prevSP != 0 || prevDP != 0 {
 			cp := clonePathDecision(m.decision)
 			actions.primaryChanged = &cp
+			actions.primaryMetrics = &primaryLogMetrics{}
 		}
 	}
 
@@ -941,7 +1207,7 @@ func (m *MultipathMux) triggerEvalNow(now time.Time) {
 	m.runPostEvalActions(actions)
 }
 
-func (m *MultipathMux) handleLinkIOError(id model.LinkID, _ error) {
+func (m *MultipathMux) handleLinkIOError(id model.LinkID, ioErr error) {
 	now := time.Now()
 
 	m.mu.Lock()
@@ -961,13 +1227,31 @@ func (m *MultipathMux) handleLinkIOError(id model.LinkID, _ error) {
 	l.stateMu.Unlock()
 
 	actions := m.evaluateLocked(now)
-	m.migrateLinkFramesLocked(id, m.decision.StreamPrimary)
-	empty := len(m.links) == 0 && !m.closed
+	migrated := m.migrateLinkFramesLocked(id, m.decision.StreamPrimary)
+	targetPrimary := m.decision.StreamPrimary
+	remaining := len(m.links)
+	empty := remaining == 0 && !m.closed
 	onState := m.binding.OnLinkState
 	onEmpty := m.binding.OnEmpty
 	m.mu.Unlock()
 
 	l.shutdown(true)
+
+	m.log().Debug("multipath link carrier io error",
+		"peer", m.peerID(),
+		"link_id", id,
+		"pruned", wasPruned,
+		"remaining_links", remaining,
+		"err", ioErr,
+	)
+	if migrated > 0 {
+		m.log().Debug("multipath migrated unacked frames",
+			"peer", m.peerID(),
+			"from_link_id", id,
+			"to_link_id", targetPrimary,
+			"frames", migrated,
+		)
+	}
 
 	m.runPostEvalActions(actions)
 	if !wasPruned && onState != nil {
@@ -985,11 +1269,13 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 	raw := buf.Bytes()
 	if len(raw) == 0 {
 		buf.Release()
+		m.logHotPathDrop(time.Now(), "empty_frame", l.id, 0)
 		return
 	}
 	typ, err := parseVersionType(raw[0])
 	if err != nil {
 		buf.Release()
+		m.logHotPathDrop(time.Now(), "invalid_frame_header", l.id, 0)
 		return
 	}
 	now := time.Now()
@@ -999,6 +1285,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 		p, err := decodeProbeFrame(raw)
 		buf.Release()
 		if err != nil || p.IsPong {
+			m.logHotPathDrop(now, "malformed_probe_ping", l.id, 0)
 			return
 		}
 		l.rxFrames.Add(1)
@@ -1010,19 +1297,28 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 		p, err := decodeProbeFrame(raw)
 		buf.Release()
 		if err != nil || !p.IsPong {
+			m.logHotPathDrop(now, "malformed_probe_pong", l.id, 0)
 			return
 		}
 		l.rxFrames.Add(1)
 		m.notifyLinkReceived(l, now)
 		changed, newState := l.handlePong(p, now)
-		if changed && m.binding.OnLinkState != nil {
-			m.binding.OnLinkState(l.id, newState)
+		if changed {
+			m.log().Debug("multipath link state changed",
+				"peer", m.peerID(),
+				"link_id", l.id,
+				"state", newState.String(),
+			)
+			if m.binding.OnLinkState != nil {
+				m.binding.OnLinkState(l.id, newState)
+			}
 		}
 		m.triggerEvalNow(now)
 
 	case frameTypeStreamData, frameTypeStreamAck:
 		if !l.reliable {
 			buf.Release()
+			m.logHotPathDrop(now, "unexpected_raw_stream_frame_on_unreliable_link", l.id, 0)
 			return
 		}
 		l.rxFrames.Add(1)
@@ -1032,6 +1328,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 	case frameTypeARQSegment:
 		if l.reliable || l.kcp == nil {
 			buf.Release()
+			m.logHotPathDrop(now, "unexpected_arq_segment_on_reliable_link", l.id, 0)
 			return
 		}
 		l.rxFrames.Add(1)
@@ -1042,6 +1339,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 			l.enqueueARQSegments(outFrames)
 		}
 		if err != nil {
+			m.logKCPDebug(now, "multipath kcp arq input rejected", l.id, err)
 			return
 		}
 		for _, l2 := range inFrames {
@@ -1052,6 +1350,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 		hdr, err := decodeDatagramHeader(raw)
 		if err != nil {
 			buf.Release()
+			m.logHotPathDrop(now, "malformed_datagram", l.id, 0)
 			return
 		}
 		l.rxFrames.Add(1)
@@ -1061,6 +1360,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 		m.mu.Unlock()
 		if ch == nil {
 			buf.Release()
+			m.logHotPathDrop(now, "unknown_datagram_channel", l.id, hdr.ChannelID)
 			return
 		}
 		ch.handleIncomingDatagram(hdr, buf, now)
@@ -1069,6 +1369,7 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 		_, extID, err := decodeExtDatagramHeader(raw)
 		if err != nil {
 			buf.Release()
+			m.logHotPathDrop(now, "malformed_ext_datagram", l.id, 0)
 			return
 		}
 		l.rxFrames.Add(1)
@@ -1084,23 +1385,35 @@ func (m *MultipathMux) handleIncomingL1Frame(l *link, buf *model.Buffer) {
 		}
 
 	case frameTypeLinkGoaway:
-		_, err := decodeLinkGoawayFrame(raw)
+		reasonCode, err := decodeLinkGoawayFrame(raw)
 		buf.Release()
 		if err != nil {
+			m.logHotPathDrop(now, "malformed_link_goaway", l.id, 0)
 			return
 		}
 		l.rxFrames.Add(1)
 		m.notifyLinkReceived(l, now)
+		m.log().Debug("multipath received remote link goaway",
+			"peer", m.peerID(),
+			"link_id", l.id,
+			"code", reasonCode,
+		)
 		m.handleRemoteLinkGoaway(l, now)
 
 	default:
 		buf.Release()
+		m.logHotPathDrop(now, "unknown_frame_type", l.id, 0)
 	}
 }
 
 func (m *MultipathMux) notifyLinkReceived(l *link, now time.Time) {
 	restored, st := l.markReceived(now)
 	if restored {
+		m.log().Debug("multipath link state changed",
+			"peer", m.peerID(),
+			"link_id", l.id,
+			"state", st.String(),
+		)
 		if m.binding.OnLinkState != nil {
 			m.binding.OnLinkState(l.id, st)
 		}
@@ -1219,6 +1532,7 @@ func (m *MultipathMux) sendDatagram(ctx context.Context, ch *multipathChannel, d
 
 	if dl == nil {
 		// 04 §4.3: drop immediately when no DatagramPrimary is available.
+		m.logHotPathDrop(time.Now(), "no_datagram_primary", 0, ch.id)
 		return nil
 	}
 
@@ -1375,16 +1689,34 @@ func (m *MultipathMux) handleInboundChanOpen(p chanOpenPayload) {
 
 	if p.ChannelID == 0 || isOdd != remoteShouldBeOdd || !validDelivery {
 		m.mu.Unlock()
+		m.log().Warn("multipath rejected inbound channel open",
+			"peer", m.peerID(),
+			"channel_id", p.ChannelID,
+			"service_id", p.Spec.ServiceID,
+			"code", "protocol_error",
+		)
 		sendAck(chanOpenAckPayload{ChannelID: p.ChannelID, OK: false, Code: "protocol_error"}, nil, nil)
 		return
 	}
 	if _, exists := m.channels[p.ChannelID]; exists {
 		m.mu.Unlock()
+		m.log().Warn("multipath rejected inbound channel open",
+			"peer", m.peerID(),
+			"channel_id", p.ChannelID,
+			"service_id", p.Spec.ServiceID,
+			"code", "protocol_error",
+		)
 		sendAck(chanOpenAckPayload{ChannelID: p.ChannelID, OK: false, Code: "protocol_error"}, nil, nil)
 		return
 	}
 	if m.businessChannelCountLocked() >= m.cfg.MaxConcurrentChannels {
 		m.mu.Unlock()
+		m.log().Warn("multipath rejected inbound channel open",
+			"peer", m.peerID(),
+			"channel_id", p.ChannelID,
+			"service_id", p.Spec.ServiceID,
+			"code", "busy",
+		)
 		sendAck(chanOpenAckPayload{ChannelID: p.ChannelID, OK: false, Code: "busy"}, nil, nil)
 		return
 	}
@@ -1397,6 +1729,13 @@ func (m *MultipathMux) handleInboundChanOpen(p chanOpenPayload) {
 	m.channels[p.ChannelID] = ch
 	onAccept := m.binding.OnAcceptChannel
 	m.mu.Unlock()
+
+	m.log().Debug("multipath inbound channel accepted",
+		"peer", m.peerID(),
+		"channel_id", p.ChannelID,
+		"service_id", p.Spec.ServiceID,
+		"delivery", p.Spec.Delivery,
+	)
 
 	sendAck(chanOpenAckPayload{
 		ChannelID:     p.ChannelID,
@@ -1436,5 +1775,10 @@ func (m *MultipathMux) handleInboundChanReset(p chanResetPayload) {
 	if ch == nil {
 		return
 	}
+	m.log().Debug("multipath channel reset by peer",
+		"peer", m.peerID(),
+		"channel_id", p.ChannelID,
+		"code", p.Code,
+	)
 	ch.localReset(p.Code, fmt.Errorf("%w: remote reset (%d)", contract.ErrClosed, p.Code))
 }

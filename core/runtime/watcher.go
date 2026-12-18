@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"ConnectWithMe/core/events"
 )
 
 const (
@@ -54,7 +56,7 @@ func NewConfigWatcher(files []string, interval, debounce time.Duration, logger *
 	cleanFiles := normalizeWatchFiles(files)
 	var watchLogger *slog.Logger
 	if logger != nil {
-		watchLogger = logger.With(slog.String("component", "watcher"))
+		watchLogger = events.ComponentLogger(logger, "watcher")
 	}
 	return &ConfigWatcher{
 		files:    cleanFiles,

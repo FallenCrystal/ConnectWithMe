@@ -154,7 +154,7 @@ func TestPhase5_CLIAndBundleAcceptance(t *testing.T) {
 
 		// 1. cwm version (text & json)
 		outText, errText, code := env.run(t, workDir, "version")
-		if code != 0 || !strings.Contains(outText, "plugins=22") {
+		if code != 0 || !strings.Contains(outText, "plugins=33") {
 			t.Fatalf("cwm version text: code=%d out=%q err=%q", code, outText, errText)
 		}
 		outJSON, errJSON, code := env.run(t, workDir, "--format", "json", "version")
@@ -171,11 +171,11 @@ func TestPhase5_CLIAndBundleAcceptance(t *testing.T) {
 		if err := json.Unmarshal([]byte(outJSON), &verDoc); err != nil {
 			t.Fatalf("unmarshal version json: %v\n%s", err, outJSON)
 		}
-		if verDoc.Version == "" || verDoc.OS != goruntime.GOOS || verDoc.Arch != goruntime.GOARCH || verDoc.PluginCount != 22 {
+		if verDoc.Version == "" || verDoc.OS != goruntime.GOOS || verDoc.Arch != goruntime.GOARCH || verDoc.PluginCount != 33 {
 			t.Fatalf("unexpected version json: %+v", verDoc)
 		}
 
-		// 2. cwm plugins list (22 plugins, --category, invalid --category -> exit 2)
+		// 2. cwm plugins list (33 plugins, --category, invalid --category -> exit 2)
 		plugOut, plugErr, code := env.run(t, workDir, "--format", "json", "plugins", "list")
 		if code != 0 {
 			t.Fatalf("plugins list failed: code=%d err=%q", code, plugErr)
@@ -191,8 +191,8 @@ func TestPhase5_CLIAndBundleAcceptance(t *testing.T) {
 		if err := json.Unmarshal([]byte(plugOut), &plugDoc); err != nil {
 			t.Fatalf("unmarshal plugins list: %v", err)
 		}
-		if len(plugDoc.Plugins) != 22 {
-			t.Fatalf("plugins list count=%d, want 22", len(plugDoc.Plugins))
+		if len(plugDoc.Plugins) != 33 {
+			t.Fatalf("plugins list count=%d, want 33", len(plugDoc.Plugins))
 		}
 
 		authPlugOut, _, code := env.run(t, workDir, "--format", "json", "plugins", "list", "--category", "auth")

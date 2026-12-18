@@ -14,6 +14,7 @@ import (
 	"ConnectWithMe/core/config"
 	"ConnectWithMe/core/contract"
 	"ConnectWithMe/core/control"
+	"ConnectWithMe/core/events"
 	"ConnectWithMe/core/model"
 	"ConnectWithMe/core/schema"
 )
@@ -1227,7 +1228,7 @@ func (e *EngineRuntime) applyKeptNetworkPlan(
 			}
 			var sockLogger *slog.Logger
 			if rt.Logger != nil {
-				sockLogger = rt.Logger.With(slog.String("component", "packetsock"), slog.String("socket_id", psm.ID))
+				sockLogger = events.ComponentLogger(rt.Logger, "packetsock").With(slog.String("socket_id", psm.ID))
 			}
 			shared, sErr := newSharedPacketSocketWithLogger(psm.ID, rawSock, sockLogger)
 			if sErr != nil {

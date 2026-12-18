@@ -12,6 +12,7 @@ import (
 	"ConnectWithMe/core/config"
 	"ConnectWithMe/core/contract"
 	"ConnectWithMe/core/control"
+	"ConnectWithMe/core/events"
 	"ConnectWithMe/core/model"
 )
 
@@ -129,7 +130,7 @@ func NewConnectionManager(rt *NetworkRuntime) *ConnectionManager {
 
 	var logger *slog.Logger
 	if rt.Logger != nil {
-		logger = rt.Logger.With(slog.String("component", "connmgr"))
+		logger = events.ComponentLogger(rt.Logger, "connmgr")
 	}
 
 	cm := &ConnectionManager{
@@ -1152,9 +1153,9 @@ func (cm *ConnectionManager) collectEligibleCandidates(u *upstreamEntry, target 
 		for _, bc := range u.cfg.Bootstrap {
 			conn, ok := cm.rt.host.Connector(bc.HandlerType)
 			if !ok {
-				if cm.rt.Logger != nil {
-					cm.rt.Logger.Debug("skipping bootstrap candidate: no connector for handler_type",
-						"upstream", u.cfg.ID, "candidate_id", bc.ID, "handler_type", bc.HandlerType)
+				if cm.logger != nil {
+					cm.logger.Debug("skipping bootstrap candidate: no connector for handler_type",
+						"upstream_id", u.cfg.ID, "candidate_id", bc.ID, "handler_type", bc.HandlerType)
 				}
 				continue
 			}

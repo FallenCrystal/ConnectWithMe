@@ -18,29 +18,11 @@ import (
 
 	"ConnectWithMe/cmd/cwm/adminipc"
 	"ConnectWithMe/core/config"
+	"ConnectWithMe/core/events"
 	"ConnectWithMe/core/registry"
 	"github.com/tailscale/hujson"
 
-	_ "ConnectWithMe/plugins/auth/noise"
-	_ "ConnectWithMe/plugins/codec/framedelimiter"
-	_ "ConnectWithMe/plugins/codec/passthrough"
-	_ "ConnectWithMe/plugins/decorator/httpforwarded"
-	_ "ConnectWithMe/plugins/decorator/ipacl"
-	_ "ConnectWithMe/plugins/decorator/proxyproto"
-	_ "ConnectWithMe/plugins/decorator/tls"
-	_ "ConnectWithMe/plugins/discovery/hostrelay"
-	_ "ConnectWithMe/plugins/discovery/reflexive"
-	_ "ConnectWithMe/plugins/discovery/static"
-	_ "ConnectWithMe/plugins/mux/multipath"
-	_ "ConnectWithMe/plugins/outbound/direct"
-	_ "ConnectWithMe/plugins/outbound/socks5"
-	_ "ConnectWithMe/plugins/path/hysteresis"
-	_ "ConnectWithMe/plugins/service/tcpforward"
-	_ "ConnectWithMe/plugins/service/udpforward"
-	_ "ConnectWithMe/plugins/transport/loopback"
-	_ "ConnectWithMe/plugins/transport/tcp"
-	_ "ConnectWithMe/plugins/transport/udp"
-	_ "ConnectWithMe/plugins/transport/ws"
+	_ "ConnectWithMe/plugins/standard"
 )
 
 func runCLI(t *testing.T, args ...string) (code int, stdout, stderr string) {
@@ -96,7 +78,7 @@ func TestVersionAndPluginsList(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &ver); err != nil {
 		t.Fatalf("decode version json: %v\n%s", err, stdout)
 	}
-	if ver.Version != Version || ver.PluginCount != len(registry.Default().All()) || ver.PluginCount != 22 {
+	if ver.Version != Version || ver.PluginCount != len(registry.Default().All()) || ver.PluginCount != 33 {
 		t.Fatalf("unexpected version payload: %+v", ver)
 	}
 
@@ -110,8 +92,8 @@ func TestVersionAndPluginsList(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &plist); err != nil {
 		t.Fatalf("decode plugins list: %v\n%s", err, stdout)
 	}
-	if len(plist.Plugins) != 22 {
-		t.Fatalf("len(plugins) = %d, want 22", len(plist.Plugins))
+	if len(plist.Plugins) != 33 {
+		t.Fatalf("len(plugins) = %d, want 33", len(plist.Plugins))
 	}
 
 	code, stdout, _ = runCLI(t, "--format", "json", "plugins", "list", "--category", "auth")
@@ -635,9 +617,9 @@ func TestBundle_GenerationAndSameFileGuard(t *testing.T) {
 func TestRotatingFileWriter(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "logs", "cwm.log")
-	w, err := newRotatingFileWriter(logPath, 50, 3)
+	w, err := events.NewRotatingFileWriter(logPath, 50, 3)
 	if err != nil {
-		t.Fatalf("newRotatingFileWriter: %v", err)
+		t.Fatalf("events.NewRotatingFileWriter: %v", err)
 	}
 	defer w.Close()
 
