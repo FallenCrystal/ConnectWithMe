@@ -1,0 +1,125 @@
+{
+  "$schema": "./cwm.template.schema.json",
+  "schema_version": "cwm.config/v1",
+  "kind": "template",
+  "profile_meta": {
+    "name": "client-basic",
+    "description": "标准客户端模板：TCP 引导 + 共享 UDP 套接字 + 反射/中继发现 + TCP 服务接入",
+    "version": "1.0.0"
+  },
+  "params": {
+    "key_file": {
+      "type": "string",
+      "description": "本节点私钥文件路径（.cwmkey）"
+    },
+    "host_public_key": {
+      "type": "string",
+      "pattern": "^base64:[A-Za-z0-9+/]{43}=$",
+      "description": "房主 X25519 公钥（base64:<32字节>）"
+    },
+    "host_address": {
+      "type": "string",
+      "description": "房主 TCP 引导地址（host:port）"
+    },
+    "service_id": {
+      "type": "string",
+      "default": "demo-service",
+      "description": "要接入的远程逻辑服务 ID"
+    },
+    "local_port": {
+      "type": "integer",
+      "default": 18080,
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "本地 TCP 接入端口"
+    }
+  },
+  "runtime": {
+    "console": {
+      "level": "info",
+      "format": "auto"
+    },
+    "admin_ipc": {
+      "enabled": true
+    },
+    "shutdown_timeout": "5s"
+  },
+  "networks": [
+    {
+      "id": "default",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": "${param.key_file}",
+          "trusted_hosts": [
+            {
+              "name": "host",
+              "public_key": "${param.host_public_key}"
+            }
+          ]
+        }
+      },
+      "upstreams": [
+        {
+          "id": "main_host",
+          "bootstrap_candidates": [
+            {
+              "id": "line_1",
+              "handler_type": "transport.tcp",
+              "priority": 100,
+              "is_relay": true,
+              "tags": ["line-1"],
+              "spec": {
+                "address": "${param.host_address}"
+              }
+            }
+          ]
+        }
+      ],
+      "connection": {
+        "candidate_policy": {
+          "dial_profiles": [
+            {
+              "id": "udp_via_main",
+              "match_handler_types": ["transport.udp"],
+              "local_options": {
+                "socket": "udp_main"
+              }
+            }
+          ]
+        }
+      },
+      "packet_sockets": [
+        {
+          "id": "udp_main",
+          "bind": "0.0.0.0:0"
+        }
+      ],
+      "discovery": [
+        {
+          "id": "reflexive",
+          "type": "discovery.peer_reflexive"
+        },
+        {
+          "id": "relay",
+          "type": "discovery.host_relay",
+          "config": {
+            "enable_relay_server": false
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "local_access",
+          "service": {
+            "type": "service.tcp_import",
+            "config": {
+              "service_id": "${param.service_id}",
+              "listen": "127.0.0.1:${param.local_port}"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

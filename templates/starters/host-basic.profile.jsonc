@@ -1,0 +1,49 @@
+{
+  // 编辑器自动补全与静态校验所用的 JSON Schema
+  "$schema": "./cwm.schema.json",
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+
+  "profile_meta": {
+    "name": "我的房主节点配置",
+    "description": "继承 builtin:host-basic 模板，接收客户端直连与中继并发布本地 TCP 服务",
+    "version": "1.0.0"
+  },
+
+  // 继承内嵌标准房主模板；可使用 `cwm tool auth.noise authorize --profile <本文件> ...` 自动追加授权玩家
+  "extends": ["builtin:host-basic"],
+
+  // 参数配置说明（可通过修改此处的 default，或在命令行传入 -p key=value 覆盖）：
+  //   - key_file:       必填，房主私钥文件路径（使用 `cwm tool auth.noise keygen` 生成）
+  //   - public_address: 必填，对外广播的公网可达 TCP 地址（如 "198.51.100.10:17001"）
+  //   - listen_tcp:     可选，默认 "0.0.0.0:17001"
+  //   - listen_udp:     可选，默认 "0.0.0.0:17002"
+  //   - service_id:     可选，默认 "demo-service"
+  //   - target_address: 可选，默认 "127.0.0.1:25565"
+  "params": {
+    "key_file": {
+      "type": "string",
+      "default": "./host.cwmkey",
+      "description": "房主私钥文件路径（相对于本配置文件所在目录）"
+    },
+    "target_address": {
+      "type": "string",
+      "default": "127.0.0.1:25565",
+      "description": "本地被转发的目标 TCP 服务地址"
+    }
+  },
+
+  // 最小必填网络骨架（按 id "default" 与 builtin:host-basic 合并；authorize 工具会向 authorized_peers 写入玩家）
+  "networks": [
+    {
+      "id": "default",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": "${param.key_file}",
+          "authorized_peers": []
+        }
+      }
+    }
+  ]
+}

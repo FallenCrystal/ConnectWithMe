@@ -13,15 +13,15 @@ import (
 type PluginCategory string
 
 const (
-	CategoryOutbound   PluginCategory = "outbound"   // 1. Outbound path: direct / proxied dialing (TCP stream & UDP packet)
-	CategoryTransport  PluginCategory = "transport"  // 2. Raw bearer: TCP / UDP / WebSocket / Loopback
-	CategoryDecorator  PluginCategory = "decorator"  // 3. Link wrapper & origin metadata extraction: ACL / PROXY / XFF / TLS
-	CategoryAuth       PluginCategory = "auth"       // 4. Identity authentication, authorization & per-link encryption
-	CategoryDiscovery  PluginCategory = "discovery"  // 5. Candidate discovery, signaling, dynamic link injection
-	CategoryMux        PluginCategory = "mux"        // 6. Multipath session multiplexing & seamless migration
-	CategoryPathPolicy PluginCategory = "path"       // 7. Link quality evaluation & path selection policy
-	CategoryCodec      PluginCategory = "codec"      // 8. Protocol codec & cross-protocol translation
-	CategoryService    PluginCategory = "service"    // 9. Service export & local ingress
+	CategoryOutbound   PluginCategory = "outbound"  // 1. Outbound path: direct / proxied dialing (TCP stream & UDP packet)
+	CategoryTransport  PluginCategory = "transport" // 2. Raw bearer: TCP / UDP / WebSocket / Loopback
+	CategoryDecorator  PluginCategory = "decorator" // 3. Link wrapper & origin metadata extraction: ACL / PROXY / XFF / TLS
+	CategoryAuth       PluginCategory = "auth"      // 4. Identity authentication, authorization & per-link encryption
+	CategoryDiscovery  PluginCategory = "discovery" // 5. Candidate discovery, signaling, dynamic link injection
+	CategoryMux        PluginCategory = "mux"       // 6. Multipath session multiplexing & seamless migration
+	CategoryPathPolicy PluginCategory = "path"      // 7. Link quality evaluation & path selection policy
+	CategoryCodec      PluginCategory = "codec"     // 8. Protocol codec & cross-protocol translation
+	CategoryService    PluginCategory = "service"   // 9. Service export & local ingress
 )
 
 // PluginSpec describes a registered plugin type and its static capabilities.
@@ -187,4 +187,16 @@ type TargetEndpointProvider interface {
 // the number of currently active business channels (excluding ControlChannel #0).
 type ActiveChannelCounter interface {
 	ActiveChannelCount() int
+}
+
+// PathDecisionProvider is optionally implemented by SessionMuxPlugin implementations
+// to expose the current path selection decision.
+type PathDecisionProvider interface {
+	CurrentPathDecision() PathDecision
+}
+
+// PublicKeyProvider is optionally implemented by AuthenticatorPlugin implementations
+// to expose the local node's encoded public key string.
+type PublicKeyProvider interface {
+	PublicKey() string
 }

@@ -62,6 +62,20 @@ type mockStaticCandidate struct {
 	Spec        json.RawMessage `json:"spec" jsonschema:"required,description=Dial spec"`
 }
 
+type mockAssetDialSpec struct {
+	CertFile schema.FilePath `json:"cert_file,omitempty" jsonschema:"description=Optional cert file"`
+	Address  string          `json:"address" jsonschema:"required,description=Remote address"`
+}
+
+type mockTLSDecCfgWithFiles struct {
+	Mode     string          `json:"mode" jsonschema:"required,enum=server,enum=client,description=TLS mode"`
+	CertFile schema.FilePath `json:"cert_file,omitempty" jsonschema:"description=Cert file"`
+}
+
+func (c mockTLSDecCfgWithFiles) AllowedDirections() (inbound, outbound bool) {
+	return c.Mode == "server", c.Mode == "client"
+}
+
 type mockStaticDiscoveryCfg struct {
 	Candidates []mockStaticCandidate `json:"candidates" jsonschema:"required,description=Static candidates"`
 }
@@ -290,6 +304,28 @@ func newMockRegistry() *registry.Registry {
 		Summary:   "Mock static discovery with CandidateSpecProvider",
 		NewConfig: func() any { return &mockStaticDiscoveryCfg{} },
 		NewPlugin: func() contract.Plugin { return mockPlugin{"discovery.mock_static"} },
+	})
+	r.Register(contract.PluginSpec{
+		Type:      "decorator.mock_tls_file",
+		Category:  contract.CategoryDecorator,
+		Summary:   "Mock TLS with file",
+		LinkKinds: contract.LinkKindStream,
+		NewConfig: func() any { return &mockTLSDecCfgWithFiles{} },
+		NewPlugin: func() contract.Plugin { return mockPlugin{"decorator.mock_tls_file"} },
+	})
+	r.Register(contract.PluginSpec{
+		Type:                 "transport.mock_asset",
+		Category:             contract.CategoryTransport,
+		Summary:              "Mock transport with FilePath dial spec",
+		LinkKinds:            contract.LinkKindStream,
+		RequiredOutboundCaps: contract.OutboundCaps{Stream: true},
+		NewConfig:            func() any { return &mockTCPCfg{} },
+		NewPlugin:            func() contract.Plugin { return mockPlugin{"transport.mock_asset"} },
+		Connectors: []contract.ConnectorSpec{{
+			HandlerType:     "transport.mock_asset",
+			NewDialSpec:     func() any { return &mockAssetDialSpec{} },
+			NewLocalOptions: func() any { return &mockTCPLocalOpts{NoDelay: true} },
+		}},
 	})
 
 	_ = context.Background()
@@ -946,5 +982,269 @@ func TestStage7_CandidateSpecProviderValidation(t *testing.T) {
 	}`), 0644)
 	if _, err := config.Load(config.LoadOptions{ProfilePath: p, Registry: reg}); err != nil {
 		t.Fatalf("expected valid CandidateSpecProvider config to succeed, got %v", err)
+	}
+}
+
+func TestInspectParams_WithExtends(t *testing.T) {
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "base.template.jsonc")
+	if err := os.WriteFile(basePath, []byte(`{
+		"schema_version": "cwm.config/v1",
+		"kind": "template",
+		"params": {
+			"key_file": { "type": "string", "description": "base key" },
+			"port": { "type": "integer", "default": 18080, "description": "base port" }
+		}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bfs := fstest.MapFS{
+		"extra.template.jsonc": &fstest.MapFile{
+			Data: []byte(`{
+				"schema_version": "cwm.config/v1",
+				"kind": "template",
+				"params": {
+					"from_builtin": { "type": "boolean", "default": true }
+				}
+			}`),
+		},
+	}
+
+	profilePath := filepath.Join(dir, "p.profile.jsonc")
+	if err := os.WriteFile(profilePath, []byte(`{
+		"schema_version": "cwm.config/v1",
+		"kind": "profile",
+		"profile_meta": { "name": "Inspect Test" },
+		"extends": ["./base.template.jsonc", "builtin:extra"],
+		"params": {
+			"port": { "type": "integer", "default": 19000, "description": "overridden port" },
+			"extra_p": { "type": "string", "default": "abc" }
+		},
+		"networks": []
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	kind, meta, params, err := config.InspectTemplateMeta(profilePath, bfs)
+	if err != nil {
+		t.Fatalf("InspectTemplateMeta: %v", err)
+	}
+	if kind != config.KindProfile {
+		t.Fatalf("kind = %q, want %q", kind, config.KindProfile)
+	}
+	if meta == nil || meta.Name != "Inspect Test" {
+		t.Fatalf("meta = %#v, want Name='Inspect Test'", meta)
+	}
+
+	params2, err := config.InspectParams(profilePath, bfs)
+	if err != nil {
+		t.Fatalf("InspectParams: %v", err)
+	}
+	if len(params) != 4 || len(params2) != 4 {
+		t.Fatalf("expected 4 merged params, got %d / %d: %#v", len(params), len(params2), params)
+	}
+	if params2["key_file"].Type != "string" || params2["key_file"].Default != nil {
+		t.Fatalf("unexpected key_file decl: %#v", params2["key_file"])
+	}
+	if params2["from_builtin"].Type != "boolean" || params2["from_builtin"].Default != true {
+		t.Fatalf("unexpected from_builtin decl: %#v", params2["from_builtin"])
+	}
+	if params2["port"].Description != "overridden port" {
+		t.Fatalf("expected overridden port description, got %#v", params2["port"])
+	}
+
+	// Cycle check in InspectParams
+	cycA := filepath.Join(dir, "cyc_a.template.jsonc")
+	cycB := filepath.Join(dir, "cyc_b.template.jsonc")
+	_ = os.WriteFile(cycA, []byte(`{"schema_version":"cwm.config/v1","kind":"template","extends":["./cyc_b.template.jsonc"]}`), 0o644)
+	_ = os.WriteFile(cycB, []byte(`{"schema_version":"cwm.config/v1","kind":"template","extends":["./cyc_a.template.jsonc"]}`), 0o644)
+	if _, err := config.InspectParams(cycA, bfs); !errors.Is(err, config.ErrCircularExtends) {
+		t.Fatalf("expected ErrCircularExtends, got %v", err)
+	}
+
+	// Extended target must be template
+	nonTmpl := filepath.Join(dir, "bad_ext.profile.jsonc")
+	_ = os.WriteFile(nonTmpl, []byte(`{"schema_version":"cwm.config/v1","kind":"profile","extends":["./p.profile.jsonc"]}`), 0o644)
+	if _, err := config.InspectParams(nonTmpl, bfs); !errors.Is(err, config.ErrExtendsKind) {
+		t.Fatalf("expected ErrExtendsKind, got %v", err)
+	}
+}
+
+func TestCollectFilePaths_And_ResolvedBundleJSON(t *testing.T) {
+	reg := newMockRegistry()
+	dir := t.TempDir()
+
+	basePath := filepath.Join(dir, "base.template.jsonc")
+	if err := os.WriteFile(basePath, []byte(`{
+		"schema_version": "cwm.config/v1",
+		"kind": "template",
+		"params": {
+			"node_key": { "type": "string" }
+		}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	profilePath := filepath.Join(dir, "profile.jsonc")
+	if err := os.WriteFile(profilePath, []byte(`{
+		"$schema": "./cwm.schema.json",
+		"schema_version": "cwm.config/v1",
+		"kind": "profile",
+		"profile_meta": { "name": "Original Name", "version": "1.0.0" },
+		"extends": ["./base.template.jsonc"],
+		"runtime": {
+			"log_file": { "path": "./logs/cwm.log" }
+		},
+		"networks": [
+			{
+				"id": "default",
+				"auth": {
+					"type": "auth.mock",
+					"config": { "key_file": "./keys/node.cwmkey" }
+				},
+				"inbounds": [
+					{
+						"id": "disabled_inb",
+						"enabled": false,
+						"transport": { "type": "transport.mock_tcp", "config": { "listen": "127.0.0.1:17000" } },
+						"decorators": [
+							{ "type": "decorator.mock_tls_file", "config": { "mode": "server", "cert_file": "./certs/ignored.pem" } }
+						]
+					},
+					{
+						"id": "enabled_inb",
+						"transport": { "type": "transport.mock_tcp", "config": { "listen": "127.0.0.1:17001" } },
+						"decorators": [
+							{ "id": "d_disabled", "enabled": false, "type": "decorator.mock_tls_file", "config": { "mode": "server", "cert_file": "./certs/disabled_dec.pem" } },
+							{ "id": "d_enabled", "type": "decorator.mock_tls_file", "config": { "mode": "server", "cert_file": "./certs/server.pem" } }
+						]
+					}
+				],
+				"upstreams": [
+					{
+						"id": "u_disabled",
+						"enabled": false,
+						"bootstrap_candidates": []
+					},
+					{
+						"id": "u_enabled",
+						"bootstrap_candidates": [
+							{
+								"id": "c_disabled",
+								"enabled": false,
+								"handler_type": "transport.mock_asset",
+								"spec": { "address": "1.2.3.4:7000", "cert_file": "./certs/cand_disabled.pem" }
+							},
+							{
+								"id": "c_enabled",
+								"handler_type": "transport.mock_asset",
+								"spec": { "address": "1.2.3.4:7001", "cert_file": "./certs/cand.pem" },
+								"decorators": [
+									{ "id": "cd_disabled", "enabled": false, "type": "decorator.mock_tls_file", "config": { "mode": "client", "cert_file": "./certs/cd_disabled.pem" } },
+									{ "id": "cd_enabled", "type": "decorator.mock_tls_file", "config": { "mode": "client", "cert_file": "./certs/cd.pem" } }
+								]
+							}
+						]
+					}
+				],
+				"discovery": [
+					{ "id": "disc_disabled", "enabled": false, "type": "discovery.mock_dup2" },
+					{
+						"id": "disc_static",
+						"type": "discovery.mock_static",
+						"config": {
+							"candidates": [
+								{
+									"handler_type": "transport.mock_asset",
+									"spec": { "address": "5.6.7.8:7001", "cert_file": "./certs/static.pem" }
+								}
+							]
+						}
+					}
+				]
+			}
+		]
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := config.Load(config.LoadOptions{
+		ProfilePath: profilePath,
+		Params:      map[string]string{"node_key": "unused"},
+		Registry:    reg,
+	})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	refs := res.CollectFilePaths()
+	got := make(map[string]config.FilePathRef, len(refs))
+	for _, ref := range refs {
+		got[ref.JSONPointer] = ref
+	}
+
+	expected := map[string]string{
+		"/networks/0/auth/config/key_file":                                             "./keys/node.cwmkey",
+		"/networks/0/inbounds/1/decorators/1/config/cert_file":                         "./certs/server.pem",
+		"/networks/0/upstreams/1/bootstrap_candidates/1/spec/cert_file":                "./certs/cand.pem",
+		"/networks/0/upstreams/1/bootstrap_candidates/1/decorators/1/config/cert_file": "./certs/cd.pem",
+		"/networks/0/discovery/1/config/candidates/0/spec/cert_file":                   "./certs/static.pem",
+	}
+	if len(got) != len(expected) {
+		t.Fatalf("CollectFilePaths returned %d refs, want %d: %#v", len(got), len(expected), refs)
+	}
+	for ptr, wantVal := range expected {
+		ref, ok := got[ptr]
+		if !ok {
+			t.Fatalf("missing expected FilePathRef %q; got %#v", ptr, refs)
+		}
+		if string(ref.Value) != wantVal {
+			t.Fatalf("ref[%q].Value = %q, want %q", ptr, ref.Value, wantVal)
+		}
+		wantAbs := filepath.Join(dir, filepath.FromSlash(wantVal))
+		if ref.ResolvedAbs != wantAbs {
+			t.Fatalf("ref[%q].ResolvedAbs = %q, want %q", ptr, ref.ResolvedAbs, wantAbs)
+		}
+	}
+
+	rewrites := map[string]string{
+		"/networks/0/auth/config/key_file":                                             "./node.cwmkey",
+		"/networks/0/inbounds/1/decorators/1/config/cert_file":                         "./server.pem",
+		"/networks/0/upstreams/1/bootstrap_candidates/1/spec/cert_file":                "./cand.pem",
+		"/networks/0/upstreams/1/bootstrap_candidates/1/decorators/1/config/cert_file": "./cd.pem",
+		"/networks/0/discovery/1/config/candidates/0/spec/cert_file":                   "./static.pem",
+	}
+	bundleBytes, err := res.ResolvedBundleJSON(rewrites, "Bundled User")
+	if err != nil {
+		t.Fatalf("ResolvedBundleJSON: %v", err)
+	}
+	var bundleDoc map[string]any
+	if err := json.Unmarshal(bundleBytes, &bundleDoc); err != nil {
+		t.Fatalf("Unmarshal bundle JSON: %v", err)
+	}
+	if _, hasExt := bundleDoc["extends"]; hasExt {
+		t.Fatalf("ResolvedBundleJSON must strip extends")
+	}
+	if _, hasParams := bundleDoc["params"]; hasParams {
+		t.Fatalf("ResolvedBundleJSON must strip params")
+	}
+	if bundleDoc["$schema"] != "./cwm.schema.json" {
+		t.Fatalf("ResolvedBundleJSON $schema = %v, want ./cwm.schema.json", bundleDoc["$schema"])
+	}
+	pm := bundleDoc["profile_meta"].(map[string]any)
+	if pm["name"] != "Bundled User" {
+		t.Fatalf("profile_meta.name = %v, want Bundled User", pm["name"])
+	}
+	nets := bundleDoc["networks"].([]any)
+	n0 := nets[0].(map[string]any)
+	authCfg := n0["auth"].(map[string]any)["config"].(map[string]any)
+	if authCfg["key_file"] != "./node.cwmkey" {
+		t.Fatalf("rewritten key_file = %v, want ./node.cwmkey", authCfg["key_file"])
+	}
+	disc1 := n0["discovery"].([]any)[1].(map[string]any)
+	cand0Spec := disc1["config"].(map[string]any)["candidates"].([]any)[0].(map[string]any)["spec"].(map[string]any)
+	if cand0Spec["cert_file"] != "./static.pem" {
+		t.Fatalf("rewritten static candidate cert_file = %v, want ./static.pem", cand0Spec["cert_file"])
 	}
 }

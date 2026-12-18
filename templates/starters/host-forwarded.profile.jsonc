@@ -1,0 +1,48 @@
+{
+  // 编辑器自动补全与静态校验所用的 JSON Schema
+  "$schema": "./cwm.schema.json",
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+
+  "profile_meta": {
+    "name": "端口转发后房主配置",
+    "description": "继承 builtin:host-forwarded 模板，仅监听本地回环并通过 PROXY Protocol 核验真实客户端来源",
+    "version": "1.0.0"
+  },
+
+  // 继承内嵌端口转发/反代房主模板
+  "extends": ["builtin:host-forwarded"],
+
+  // 参数配置说明（可通过修改此处的 default，或在命令行传入 -p key=value 覆盖）：
+  //   - key_file:       必填，房主私钥文件路径（.cwmkey）
+  //   - public_address: 必填，端口转发/反代对外公网地址（如 "relay.example.com:7001"）
+  //   - listen_local:   可选，默认 "127.0.0.1:17001"
+  //   - service_id:     可选，默认 "demo-service"
+  //   - target_address: 可选，默认 "127.0.0.1:25565"
+  "params": {
+    "key_file": {
+      "type": "string",
+      "default": "./host.cwmkey",
+      "description": "房主私钥文件路径（相对于本配置文件所在目录）"
+    },
+    "target_address": {
+      "type": "string",
+      "default": "127.0.0.1:25565",
+      "description": "本地被转发的目标 TCP 服务地址"
+    }
+  },
+
+  // 最小必填网络骨架（按 id "default" 与 builtin:host-forwarded 合并）
+  "networks": [
+    {
+      "id": "default",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": "${param.key_file}",
+          "authorized_peers": []
+        }
+      }
+    }
+  ]
+}

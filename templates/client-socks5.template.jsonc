@@ -1,0 +1,119 @@
+{
+  "$schema": "./cwm.template.schema.json",
+  "schema_version": "cwm.config/v1",
+  "kind": "template",
+  "profile_meta": {
+    "name": "client-socks5",
+    "description": "SOCKS5 代理出站客户端模板：经 SOCKS5 代理连接房主并导入远程 TCP 服务",
+    "version": "1.0.0"
+  },
+  "params": {
+    "key_file": {
+      "type": "string",
+      "description": "本节点私钥文件路径（.cwmkey）"
+    },
+    "host_public_key": {
+      "type": "string",
+      "pattern": "^base64:[A-Za-z0-9+/]{43}=$",
+      "description": "房主 X25519 公钥（base64:<32字节>）"
+    },
+    "host_address": {
+      "type": "string",
+      "description": "房主 TCP 引导地址（host:port）"
+    },
+    "socks5_server": {
+      "type": "string",
+      "description": "SOCKS5 代理服务器地址（host:port）"
+    },
+    "service_id": {
+      "type": "string",
+      "default": "demo-service",
+      "description": "要接入的远程逻辑服务 ID"
+    },
+    "local_port": {
+      "type": "integer",
+      "default": 18080,
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "本地 TCP 接入端口"
+    }
+  },
+  "runtime": {
+    "console": {
+      "level": "info",
+      "format": "auto"
+    },
+    "admin_ipc": {
+      "enabled": true
+    },
+    "shutdown_timeout": "5s"
+  },
+  "networks": [
+    {
+      "id": "default",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": "${param.key_file}",
+          "trusted_hosts": [
+            {
+              "name": "host",
+              "public_key": "${param.host_public_key}"
+            }
+          ]
+        }
+      },
+      "outbounds": [
+        {
+          "id": "socks5_proxy",
+          "type": "outbound.socks5",
+          "config": {
+            "server": "${param.socks5_server}"
+          }
+        }
+      ],
+      "default_outbound": "socks5_proxy",
+      "upstreams": [
+        {
+          "id": "main_host",
+          "bootstrap_candidates": [
+            {
+              "id": "line_1",
+              "handler_type": "transport.tcp",
+              "priority": 100,
+              "is_relay": true,
+              "tags": ["socks5"],
+              "spec": {
+                "address": "${param.host_address}"
+              },
+              "local_options": {
+                "outbound": "socks5_proxy"
+              }
+            }
+          ]
+        }
+      ],
+      "discovery": [
+        {
+          "id": "relay",
+          "type": "discovery.host_relay",
+          "config": {
+            "enable_relay_server": false
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "local_access",
+          "service": {
+            "type": "service.tcp_import",
+            "config": {
+              "service_id": "${param.service_id}",
+              "listen": "127.0.0.1:${param.local_port}"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

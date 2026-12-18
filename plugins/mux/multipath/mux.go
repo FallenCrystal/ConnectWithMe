@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -304,6 +305,24 @@ func (m *MultipathMux) SnapshotLinks() []contract.LinkMetricsSnapshot {
 	return out
 }
 
+func clonePathDecision(d contract.PathDecision) contract.PathDecision {
+	return contract.PathDecision{
+		StreamPrimary:   d.StreamPrimary,
+		DatagramPrimary: d.DatagramPrimary,
+		Standby:         slices.Clone(d.Standby),
+		Prune:           slices.Clone(d.Prune),
+		Scores:          maps.Clone(d.Scores),
+	}
+}
+
+// CurrentPathDecision implements contract.PathDecisionProvider, returning a deep clone
+// of the current path selection decision.
+func (m *MultipathMux) CurrentPathDecision() contract.PathDecision {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return clonePathDecision(m.decision)
+}
+
 // OpenChannel initiates a new multiplexed channel and waits for peer chan_open_ack.
 func (m *MultipathMux) OpenChannel(ctx context.Context, spec contract.ChannelOpenSpec) (contract.Channel, error) {
 	if err := ctx.Err(); err != nil {
@@ -495,11 +514,12 @@ func (m *MultipathMux) countInFlightByLinkLocked() map[model.LinkID]int {
 }
 
 type postEvalActions struct {
-	stateChanges []linkStateEvent
-	pruneFinish  []*link
-	deadLinks    []*link
-	remoteDead   []*link
-	onEmpty      bool
+	stateChanges   []linkStateEvent
+	pruneFinish    []*link
+	deadLinks      []*link
+	remoteDead     []*link
+	onEmpty        bool
+	primaryChanged *contract.PathDecision
 }
 
 type linkStateEvent struct {
@@ -514,6 +534,7 @@ func (m *MultipathMux) evaluateLocked(now time.Time) postEvalActions {
 	}
 
 	prevStreamPrimary := m.decision.StreamPrimary
+	prevDatagramPrimary := m.decision.DatagramPrimary
 	inFlight := m.countInFlightByLinkLocked()
 
 	snaps := make([]contract.LinkMetricsSnapshot, 0, len(m.links))
@@ -628,6 +649,11 @@ func (m *MultipathMux) evaluateLocked(now time.Time) postEvalActions {
 		actions.onEmpty = true
 	}
 
+	if m.decision.StreamPrimary != prevStreamPrimary || m.decision.DatagramPrimary != prevDatagramPrimary {
+		cp := clonePathDecision(m.decision)
+		actions.primaryChanged = &cp
+	}
+
 	return actions
 }
 
@@ -737,6 +763,7 @@ func (m *MultipathMux) emitFailoverAcksLocked(targetPrimary model.LinkID) {
 func (m *MultipathMux) runPostEvalActions(actions postEvalActions) {
 	onState := m.binding.OnLinkState
 	onPrune := m.binding.OnLinkPrune
+	onPrimaryChanged := m.binding.OnPrimaryChanged
 	onEmpty := m.binding.OnEmpty
 
 	for _, ev := range actions.stateChanges {
@@ -760,6 +787,9 @@ func (m *MultipathMux) runPostEvalActions(actions postEvalActions) {
 		if onState != nil {
 			onState(l.id, contract.LinkDead)
 		}
+	}
+	if actions.primaryChanged != nil && onPrimaryChanged != nil {
+		onPrimaryChanged(*actions.primaryChanged)
 	}
 	if actions.onEmpty && onEmpty != nil {
 		onEmpty()
@@ -861,15 +891,24 @@ func (m *MultipathMux) onPeriodicTick(now time.Time) {
 		if sub.onEmpty {
 			actions.onEmpty = true
 		}
+		if sub.primaryChanged != nil {
+			actions.primaryChanged = sub.primaryChanged
+		}
 	}
 
 	for _, id := range deadIDs {
 		m.migrateLinkFramesLocked(id, m.decision.StreamPrimary)
 	}
 	if len(deadIDs) > 0 && len(m.links) == 0 {
+		prevSP := m.decision.StreamPrimary
+		prevDP := m.decision.DatagramPrimary
 		m.decision.StreamPrimary = 0
 		m.decision.DatagramPrimary = 0
 		actions.onEmpty = true
+		if prevSP != 0 || prevDP != 0 {
+			cp := clonePathDecision(m.decision)
+			actions.primaryChanged = &cp
+		}
 	}
 
 	for _, ch := range m.channels {

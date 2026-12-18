@@ -1,0 +1,130 @@
+{
+  "$schema": "./cwm.template.schema.json",
+  "schema_version": "cwm.config/v1",
+  "kind": "template",
+  "profile_meta": {
+    "name": "host-basic",
+    "description": "标准房主模板：TCP/UDP 入站监听 + 静态/反射/中继发现 + TCP 服务发布",
+    "version": "1.0.0"
+  },
+  "params": {
+    "key_file": {
+      "type": "string",
+      "description": "房主私钥文件路径（.cwmkey）"
+    },
+    "listen_tcp": {
+      "type": "string",
+      "default": "0.0.0.0:17001",
+      "description": "TCP 入站监听地址（host:port）"
+    },
+    "listen_udp": {
+      "type": "string",
+      "default": "0.0.0.0:17002",
+      "description": "UDP 共享套接字绑定地址（host:port）"
+    },
+    "public_address": {
+      "type": "string",
+      "description": "对外广播的公网可达 TCP 地址（host:port）"
+    },
+    "service_id": {
+      "type": "string",
+      "default": "demo-service",
+      "description": "要发布的逻辑服务 ID"
+    },
+    "target_address": {
+      "type": "string",
+      "default": "127.0.0.1:25565",
+      "description": "本地目标 TCP 服务地址（host:port）"
+    }
+  },
+  "runtime": {
+    "console": {
+      "level": "info",
+      "format": "auto"
+    },
+    "admin_ipc": {
+      "enabled": true
+    },
+    "shutdown_timeout": "5s"
+  },
+  "networks": [
+    {
+      "id": "default",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": "${param.key_file}",
+          "authorized_peers": []
+        }
+      },
+      "inbounds": [
+        {
+          "id": "tcp_main",
+          "transport": {
+            "type": "transport.tcp",
+            "config": {
+              "listen": "${param.listen_tcp}"
+            }
+          }
+        },
+        {
+          "id": "udp_direct",
+          "transport": {
+            "type": "transport.udp",
+            "config": {
+              "socket": "udp_main"
+            }
+          }
+        }
+      ],
+      "packet_sockets": [
+        {
+          "id": "udp_main",
+          "bind": "${param.listen_udp}"
+        }
+      ],
+      "discovery": [
+        {
+          "id": "static",
+          "type": "discovery.static",
+          "config": {
+            "candidates": [
+              {
+                "id": "tcp_public",
+                "handler_type": "transport.tcp",
+                "priority": 100,
+                "spec": {
+                  "address": "${param.public_address}"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "reflexive",
+          "type": "discovery.peer_reflexive"
+        },
+        {
+          "id": "relay",
+          "type": "discovery.host_relay",
+          "config": {
+            "enable_relay_server": true,
+            "enable_relay_client": true
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "export_local",
+          "service": {
+            "type": "service.tcp_export",
+            "config": {
+              "service_id": "${param.service_id}",
+              "target": "${param.target_address}"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

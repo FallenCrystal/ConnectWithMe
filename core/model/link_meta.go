@@ -1,7 +1,9 @@
 package model
 
 import (
+	"encoding/json"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -215,4 +217,45 @@ func (m *LinkMeta) Claim(key string) (any, bool) {
 	}
 	v, ok := m.claims[key]
 	return v, ok
+}
+
+type linkMetaJSON struct {
+	LinkID          LinkID           `json:"link_id"`
+	Direction       LinkDirection    `json:"direction"`
+	SourceID        string           `json:"source_id,omitempty"`
+	CandidateID     string           `json:"candidate_id,omitempty"`
+	Local           EndpointDesc     `json:"local"`
+	ImmediateRemote EndpointDesc     `json:"immediate_remote"`
+	EffectiveRemote EndpointDesc     `json:"effective_remote"`
+	Capabilities    LinkCapabilities `json:"capabilities"`
+	Tags            []string         `json:"tags,omitempty"`
+}
+
+// MarshalJSON serializes a read-only snapshot of LinkMeta without exposing claims
+// or unverified observations.
+func (m *LinkMeta) MarshalJSON() ([]byte, error) {
+	if m == nil {
+		return []byte("null"), nil
+	}
+	m.mu.RLock()
+	eff := m.immediateRemote
+	for i := len(m.observations) - 1; i >= 0; i-- {
+		if m.observations[i].Verified {
+			eff = m.observations[i].Endpoint
+			break
+		}
+	}
+	snap := linkMetaJSON{
+		LinkID:          m.linkID,
+		Direction:       m.direction,
+		SourceID:        m.sourceID,
+		CandidateID:     m.candidateID,
+		Local:           cloneEndpointDesc(m.local),
+		ImmediateRemote: cloneEndpointDesc(m.immediateRemote),
+		EffectiveRemote: cloneEndpointDesc(eff),
+		Capabilities:    m.caps,
+		Tags:            slices.Clone(m.tags),
+	}
+	m.mu.RUnlock()
+	return json.Marshal(snap)
 }

@@ -1,0 +1,125 @@
+{
+  "$schema": "./cwm.template.schema.json",
+  "schema_version": "cwm.config/v1",
+  "kind": "template",
+  "profile_meta": {
+    "name": "host-forwarded",
+    "description": "端口转发/反向代理后房主模板：本地回环 TCP 入站 + IP ACL + PROXY Protocol + 中继与服务发布",
+    "version": "1.0.0"
+  },
+  "params": {
+    "key_file": {
+      "type": "string",
+      "description": "房主私钥文件路径（.cwmkey）"
+    },
+    "listen_local": {
+      "type": "string",
+      "default": "127.0.0.1:17001",
+      "description": "本地回环监听地址（仅接受本机转发器流量）"
+    },
+    "public_address": {
+      "type": "string",
+      "description": "对外公网转发入口地址（host:port）"
+    },
+    "service_id": {
+      "type": "string",
+      "default": "demo-service",
+      "description": "要发布的逻辑服务 ID"
+    },
+    "target_address": {
+      "type": "string",
+      "default": "127.0.0.1:25565",
+      "description": "本地目标 TCP 服务地址（host:port）"
+    }
+  },
+  "runtime": {
+    "console": {
+      "level": "info",
+      "format": "auto"
+    },
+    "admin_ipc": {
+      "enabled": true
+    },
+    "shutdown_timeout": "5s"
+  },
+  "networks": [
+    {
+      "id": "default",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": "${param.key_file}",
+          "authorized_peers": []
+        }
+      },
+      "inbounds": [
+        {
+          "id": "via_forwarder",
+          "transport": {
+            "type": "transport.tcp",
+            "config": {
+              "listen": "${param.listen_local}"
+            }
+          },
+          "decorators": [
+            {
+              "id": "local_acl",
+              "type": "decorator.ip_acl",
+              "config": {
+                "allow_cidrs": ["127.0.0.0/8", "::1/128"]
+              }
+            },
+            {
+              "id": "proxy_proto",
+              "type": "decorator.proxy_protocol",
+              "config": {
+                "trusted_cidrs": ["127.0.0.0/8", "::1/128"]
+              }
+            }
+          ],
+          "tags": ["forwarded"]
+        }
+      ],
+      "discovery": [
+        {
+          "id": "static",
+          "type": "discovery.static",
+          "config": {
+            "candidates": [
+              {
+                "id": "forwarded_public",
+                "handler_type": "transport.tcp",
+                "priority": 100,
+                "is_relay": true,
+                "tags": ["forwarded"],
+                "spec": {
+                  "address": "${param.public_address}"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "relay",
+          "type": "discovery.host_relay",
+          "config": {
+            "enable_relay_server": true,
+            "enable_relay_client": true
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "export_local",
+          "service": {
+            "type": "service.tcp_export",
+            "config": {
+              "service_id": "${param.service_id}",
+              "target": "${param.target_address}"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

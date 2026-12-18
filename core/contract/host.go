@@ -64,10 +64,13 @@ type SignalHandler func(ctx context.Context, msg SignalMessage)
 type ExtDatagramHandler func(from model.NodeID, payload *model.Buffer) // Handler must call Release()
 
 type SessionInfo struct {
-	Peer      model.PeerIdentity
-	SessionID model.SessionID
-	State     SessionState
-	Links     []LinkMetricsSnapshot
+	Peer            model.PeerIdentity    `json:"peer"`
+	SessionID       model.SessionID       `json:"session_id"`
+	State           SessionState          `json:"state"`
+	StreamPrimary   model.LinkID          `json:"stream_primary,omitempty"`
+	DatagramPrimary model.LinkID          `json:"datagram_primary,omitempty"`
+	Standby         []model.LinkID        `json:"standby,omitempty"`
+	Links           []LinkMetricsSnapshot `json:"links"`
 }
 
 type SessionState uint8
@@ -96,24 +99,24 @@ const (
 )
 
 type RuntimeEvent struct {
-	Type    EventType
-	Time    time.Time
-	Network model.NetworkID
-	Peer    model.NodeID
-	LinkID  model.LinkID
-	Data    any
+	Type    EventType       `json:"type"`
+	Time    time.Time       `json:"time"`
+	Network model.NetworkID `json:"network"`
+	Peer    model.NodeID    `json:"peer,omitempty"`
+	LinkID  model.LinkID    `json:"link_id,omitempty"`
+	Data    any             `json:"data,omitempty"`
 }
 
 type ObservedEndpointEvent struct {
-	Reporter  model.NodeID
-	Endpoint  model.EndpointDesc
-	Transport string
-	SocketID  string
-	LinkID    model.LinkID
+	Reporter  model.NodeID       `json:"reporter"`
+	Endpoint  model.EndpointDesc `json:"endpoint"`
+	Transport string             `json:"transport,omitempty"`
+	SocketID  string             `json:"socket_id,omitempty"`
+	LinkID    model.LinkID       `json:"link_id,omitempty"`
 }
 
 type AuthRejectedEvent struct {
-	Direction model.LinkDirection
-	Code      string
-	Remote    model.EndpointDesc
+	Direction model.LinkDirection `json:"direction"`
+	Code      string              `json:"code"`
+	Remote    model.EndpointDesc  `json:"remote"`
 }

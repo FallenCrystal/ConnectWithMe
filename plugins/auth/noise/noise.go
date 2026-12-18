@@ -356,6 +356,17 @@ func (p *Plugin) LocalIdentity() model.PeerIdentity {
 	return p.localIdent
 }
 
+// PublicKey implements contract.PublicKeyProvider, returning the base64-encoded
+// local public key when provisioned, or "".
+func (p *Plugin) PublicKey() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !p.provisioned {
+		return ""
+	}
+	return EncodeKey(p.localPub)
+}
+
 // HandshakeTimeout returns the configured handshake timeout duration.
 func (p *Plugin) HandshakeTimeout() time.Duration {
 	p.mu.RLock()

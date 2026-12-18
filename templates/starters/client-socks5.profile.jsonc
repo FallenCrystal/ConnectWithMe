@@ -1,0 +1,50 @@
+{
+  // 编辑器自动补全与静态校验所用的 JSON Schema
+  "$schema": "./cwm.schema.json",
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+
+  "profile_meta": {
+    "name": "SOCKS5 代理客户端配置",
+    "description": "继承 builtin:client-socks5 模板，经由本地或远端 SOCKS5 代理连接房主",
+    "version": "1.0.0"
+  },
+
+  // 继承内嵌 SOCKS5 代理出站客户端模板
+  "extends": ["builtin:client-socks5"],
+
+  // 参数配置说明（可通过修改此处的 default，或在命令行传入 -p key=value 覆盖）：
+  //   - key_file:        必填，本节点私钥文件路径（.cwmkey）
+  //   - host_public_key: 必填，房主公钥（形如 "base64:..."）
+  //   - host_address:    必填，房主 TCP 引导地址（host:port）
+  //   - socks5_server:   必填，SOCKS5 代理服务器地址（如 "127.0.0.1:1080"）
+  //   - service_id:      可选，默认 "demo-service"
+  //   - local_port:      可选，默认 18080
+  "params": {
+    "key_file": {
+      "type": "string",
+      "default": "./client.cwmkey",
+      "description": "本节点私钥文件路径（相对于本配置文件所在目录）"
+    },
+    "local_port": {
+      "type": "integer",
+      "default": 18080,
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "本地 TCP 服务监听端口"
+    }
+  },
+
+  // 最小必填网络骨架（按 id "default" 与 builtin:client-socks5 合并）
+  "networks": [
+    {
+      "id": "default",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": "${param.key_file}"
+        }
+      }
+    }
+  ]
+}

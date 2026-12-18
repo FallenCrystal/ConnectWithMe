@@ -703,8 +703,16 @@ func (s *PeerSession) SnapshotInfo() contract.SessionInfo {
 	s.mu.RUnlock()
 
 	var links []contract.LinkMetricsSnapshot
+	var streamPrimary, dgramPrimary model.LinkID
+	var standby []model.LinkID
 	if mux != nil {
 		links = mux.SnapshotLinks()
+		if pdp, ok := mux.(contract.PathDecisionProvider); ok {
+			dec := pdp.CurrentPathDecision()
+			streamPrimary = dec.StreamPrimary
+			dgramPrimary = dec.DatagramPrimary
+			standby = slices.Clone(dec.Standby)
+		}
 	} else if ls != nil {
 		rawLinks := ls.Snapshot()
 		links = make([]contract.LinkMetricsSnapshot, 0, len(rawLinks))
@@ -718,10 +726,13 @@ func (s *PeerSession) SnapshotInfo() contract.SessionInfo {
 		}
 	}
 	return contract.SessionInfo{
-		Peer:      peer,
-		SessionID: id,
-		State:     st,
-		Links:     links,
+		Peer:            peer,
+		SessionID:       id,
+		State:           st,
+		StreamPrimary:   streamPrimary,
+		DatagramPrimary: dgramPrimary,
+		Standby:         standby,
+		Links:           links,
 	}
 }
 

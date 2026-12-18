@@ -153,49 +153,92 @@ func Load(opts LoadOptions) (*LoadResult, error) {
 		SchemaBundle: bundle,
 		resolvedRoot: merged,
 		secretPtrs:   secretPtrs,
+		registry:     opts.Registry,
 	}, nil
 }
 
-// InspectParams parses a profile or template (without requiring all params to be bound)
-// and returns its merged param declarations, useful for `cwm template inspect`.
+// InspectParams parses a profile or template (without requiring all params to be bound),
+// recursively resolving and merging `extends`, and returns its merged param declarations.
 func InspectParams(path string, builtinFS fs.FS) (map[string]ParamDecl, error) {
+	_, _, params, err := InspectTemplateMeta(path, builtinFS)
+	return params, err
+}
+
+// InspectTemplateMeta parses a profile or template, recursively resolving and merging
+// `extends` (requiring extended targets to be "template" and checking for cycles),
+// and returns its kind, optional profile_meta, and merged param declarations.
+func InspectTemplateMeta(path string, builtinFS fs.FS) (kind string, meta *ProfileMeta, params map[string]ParamDecl, err error) {
+	if path == "" {
+		return "", nil, nil, newSingleError(ErrExtendsKind, StageJSONCParse, Origin{}, "", "template or profile path is required", nil)
+	}
 	opts := LoadOptions{
 		ProfilePath: path,
 		BuiltinFS:   builtinFS,
 		EnvLookup:   os.LookupEnv,
 		Registry:    registry.Default(),
 	}
-	var raw []byte
+
 	var canonical string
-	if strings.HasPrefix(path, "builtin:") {
+	var raw []byte
+	isBuiltin := strings.HasPrefix(path, "builtin:")
+	if isBuiltin {
 		name := strings.TrimPrefix(path, "builtin:")
-		b, resolved, err := readBuiltinTemplate(builtinFS, name)
+		raw, canonical, err = readBuiltinTemplate(builtinFS, name)
 		if err != nil {
-			return nil, err
+			return "", nil, nil, newSingleError(ErrExtendsKind, StageExtends, Origin{File: path, Line: 1, Column: 1, FromExtends: true}, "", err.Error(), err)
 		}
-		raw = b
-		canonical = resolved
-		node, err := parseTrackedJSONC(raw, canonical, true)
+	} else {
+		canonical, err = filepath.Abs(path)
 		if err != nil {
-			return nil, err
+			return "", nil, nil, newSingleError(ErrJSONCSyntax, StageJSONCParse, Origin{File: path, Line: 1, Column: 1}, "", err.Error(), err)
 		}
-		return parseParamDecls(node)
+		raw, err = os.ReadFile(canonical)
+		if err != nil {
+			return "", nil, nil, newSingleError(ErrJSONCSyntax, StageJSONCParse, Origin{File: canonical, Line: 1, Column: 1}, "", fmt.Sprintf("read %s: %v", canonical, err), err)
+		}
 	}
 
-	absPath, err := filepath.Abs(path)
+	node, err := parseTrackedJSONC(raw, canonical, isBuiltin)
 	if err != nil {
-		return nil, err
+		return "", nil, nil, err
 	}
-	raw, err = os.ReadFile(absPath)
+	if node.Kind != kindObject {
+		return "", nil, nil, newSingleError(ErrSchemaViolation, StageJSONCParse, node.Origin, "", "root JSONC value must be an object", nil)
+	}
+
+	kindVal, kindOrig, hasKind := node.strField("kind")
+	if !hasKind {
+		return "", nil, nil, newSingleError(ErrExtendsKind, StageExtends, node.Origin, "/kind", "missing \"kind\" (expected \"profile\" or \"template\")", nil)
+	}
+	if isBuiltin && kindVal != KindTemplate {
+		return "", nil, nil, newSingleError(ErrExtendsKind, StageExtends, kindOrig, "/kind", fmt.Sprintf("invalid \"kind\" %q in %s (expected %q)", kindVal, canonical, KindTemplate), nil)
+	}
+	if kindVal != KindProfile && kindVal != KindTemplate {
+		return "", nil, nil, newSingleError(ErrExtendsKind, StageExtends, kindOrig, "/kind", fmt.Sprintf("invalid \"kind\" %q in %s (expected \"profile\" or \"template\")", kindVal, canonical), nil)
+	}
+
+	visiting := map[string]bool{canonical: true}
+	stack := []string{canonical}
+	merged, err := resolveExtendsNode(node, canonical, visiting, stack, opts)
 	if err != nil {
-		return nil, err
+		return "", nil, nil, err
 	}
-	node, err := parseTrackedJSONC(raw, absPath, false)
+
+	params, err = parseParamDecls(merged)
 	if err != nil {
-		return nil, err
+		return "", nil, nil, err
 	}
-	_ = opts
-	return parseParamDecls(node)
+
+	if pmNode, _, ok := merged.getMember("profile_meta"); ok && pmNode != nil && pmNode.Kind == kindObject {
+		pmRaw, err := pmNode.toStandardJSON()
+		if err == nil {
+			var pm ProfileMeta
+			if err := json.Unmarshal(pmRaw, &pm); err == nil {
+				meta = &pm
+			}
+		}
+	}
+	return kindVal, meta, params, nil
 }
 
 func loadAndMergeFile(
@@ -283,6 +326,16 @@ func loadAndMergeFile(
 	}
 
 	// Recursively load and merge extends if present.
+	return resolveExtendsNode(node, canonical, visiting, nextStack, opts)
+}
+
+func resolveExtendsNode(
+	node *trackedNode,
+	canonical string,
+	visiting map[string]bool,
+	stack []string,
+	opts LoadOptions,
+) (*trackedNode, error) {
 	extNode, _, hasExtends := node.getMember("extends")
 	if !hasExtends || extNode == nil || extNode.Kind == kindNull {
 		return node, nil
@@ -322,7 +375,7 @@ func loadAndMergeFile(
 			}
 			target = filepath.Join(baseDir, target)
 		}
-		tmplNode, err := loadAndMergeFile(target, true, visiting, nextStack, opts)
+		tmplNode, err := loadAndMergeFile(target, true, visiting, stack, opts)
 		if err != nil {
 			// Preserve cycle origin on the referencing extends entry if cycle detected at root.
 			var ce *ConfigError

@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"encoding/json"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -397,5 +398,78 @@ func TestMetaaccess_InternalOnlyIsolation(t *testing.T) {
 	}
 	if !strings.Contains(string(buildOut), "internal package") {
 		t.Fatalf("expected internal package compiler error, got:\n%s", buildOut)
+	}
+}
+
+func TestLinkMeta_MarshalJSONReadOnly(t *testing.T) {
+	var nilMeta *model.LinkMeta
+	nilRaw, err := json.Marshal(nilMeta)
+	if err != nil {
+		t.Fatalf("json.Marshal(nilMeta): %v", err)
+	}
+	if string(nilRaw) != "null" {
+		t.Fatalf("json.Marshal(nilMeta) = %s, want null", nilRaw)
+	}
+
+	meta := model.NewLinkMeta(
+		model.DirectionInbound,
+		"in-tcp",
+		model.EndpointDesc{Kind: model.EndpointKindIP, Value: "127.0.0.1:17001", Transport: "tcp"},
+		model.EndpointDesc{Kind: model.EndpointKindIP, Value: "127.0.0.1:50000", Transport: "tcp"},
+		model.LinkCapabilities{
+			NativeReliability: model.ReliabilityOrderedStream,
+			MaxFrameBytes:     65535,
+			CostWeight:        100,
+		},
+	)
+	meta.SetClaim("transport.ws.http_headers", map[string]string{"Authorization": "Bearer secret-token"})
+	meta.AppendObservation(model.ObservedEndpoint{
+		Endpoint:       model.EndpointDesc{Kind: model.EndpointKindIP, Value: "198.51.100.99:9999"},
+		Verified:       false,
+		VerifierPlugin: "decorator.http_forwarded",
+		ObservedAt:     time.Unix(100, 0),
+		Note:           "spoofed-header",
+	})
+	meta.AppendObservation(model.ObservedEndpoint{
+		Endpoint:       model.EndpointDesc{Kind: model.EndpointKindIP, Value: "203.0.113.45:61020", Transport: "tcp"},
+		Verified:       true,
+		VerifierPlugin: "decorator.proxy_protocol",
+		ObservedAt:     time.Unix(200, 0),
+	})
+	meta.AppendObservation(model.ObservedEndpoint{
+		Endpoint:       model.EndpointDesc{Kind: model.EndpointKindIP, Value: "198.51.100.88:8888"},
+		Verified:       false,
+		VerifierPlugin: "decorator.http_forwarded",
+		ObservedAt:     time.Unix(300, 0),
+	})
+
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatalf("json.Marshal(meta): %v", err)
+	}
+	s := string(raw)
+	if strings.Contains(s, "secret-token") || strings.Contains(s, "claims") || strings.Contains(s, "198.51.100.99") || strings.Contains(s, "198.51.100.88") {
+		t.Fatalf("MarshalJSON leaked claims or unverified observations: %s", s)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded["source_id"] != "in-tcp" {
+		t.Fatalf("source_id = %v, want in-tcp", decoded["source_id"])
+	}
+	imm := decoded["immediate_remote"].(map[string]any)
+	if imm["value"] != "127.0.0.1:50000" {
+		t.Fatalf("immediate_remote.value = %v, want 127.0.0.1:50000", imm["value"])
+	}
+	eff := decoded["effective_remote"].(map[string]any)
+	if eff["value"] != "203.0.113.45:61020" {
+		t.Fatalf("effective_remote.value = %v, want 203.0.113.45:61020", eff["value"])
+	}
+
+	// Ensure LinkMeta does not implement json.Unmarshaler (remains strictly immutable).
+	if _, ok := any(meta).(json.Unmarshaler); ok {
+		t.Fatalf("LinkMeta must not implement json.Unmarshaler")
 	}
 }

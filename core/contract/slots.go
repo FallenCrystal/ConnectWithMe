@@ -105,14 +105,15 @@ type MuxLinkHandle struct {
 }
 
 type SessionBinding struct {
-	IsInitiator     bool
-	Peer            model.PeerIdentity
-	Policy          PathPolicyPlugin
-	OnAcceptChannel func(ch Channel)
-	OnExtDatagram   func(id model.ExtFrameID, payload *model.Buffer)
-	OnLinkState     func(id model.LinkID, st LinkState)
-	OnLinkPrune     func(id model.LinkID)
-	OnEmpty         func()
+	IsInitiator      bool
+	Peer             model.PeerIdentity
+	Policy           PathPolicyPlugin
+	OnAcceptChannel  func(ch Channel)
+	OnExtDatagram    func(id model.ExtFrameID, payload *model.Buffer)
+	OnLinkState      func(id model.LinkID, st LinkState)
+	OnLinkPrune      func(id model.LinkID)
+	OnPrimaryChanged func(d PathDecision)
+	OnEmpty          func()
 }
 
 type SessionMuxPlugin interface {
@@ -140,25 +141,25 @@ const (
 )
 
 type LinkMetricsSnapshot struct {
-	LinkID         model.LinkID
-	Meta           *model.LinkMeta
-	State          LinkState
-	ConnectedAt    time.Time
-	LastRecvAt     time.Time
-	ProbeSamples   uint32
-	SmoothedRTT    time.Duration
-	RTTJitter      time.Duration
-	LossRate       float64
-	InFlightFrames int
-	Score          float64
+	LinkID         model.LinkID    `json:"link_id"`
+	Meta           *model.LinkMeta `json:"meta"`
+	State          LinkState       `json:"state"`
+	ConnectedAt    time.Time       `json:"connected_at"`
+	LastRecvAt     time.Time       `json:"last_recv_at"`
+	ProbeSamples   uint32          `json:"probe_samples"`
+	SmoothedRTT    time.Duration   `json:"smoothed_rtt"`
+	RTTJitter      time.Duration   `json:"rtt_jitter"`
+	LossRate       float64         `json:"loss_rate"`
+	InFlightFrames int             `json:"in_flight_frames"`
+	Score          float64         `json:"score"`
 }
 
 type PathDecision struct {
-	StreamPrimary   model.LinkID
-	DatagramPrimary model.LinkID
-	Standby         []model.LinkID
-	Prune           []model.LinkID
-	Scores          map[model.LinkID]float64
+	StreamPrimary   model.LinkID             `json:"stream_primary"`
+	DatagramPrimary model.LinkID             `json:"datagram_primary"`
+	Standby         []model.LinkID           `json:"standby,omitempty"`
+	Prune           []model.LinkID           `json:"prune,omitempty"`
+	Scores          map[model.LinkID]float64 `json:"scores,omitempty"`
 }
 
 type PathPolicyPlugin interface {

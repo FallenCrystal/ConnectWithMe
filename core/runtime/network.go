@@ -1040,6 +1040,9 @@ func (rt *NetworkRuntime) newPeerSessionLocked(peer model.PeerIdentity, isInitia
 				}
 				rt.emitEvent(contract.EventLinkDown, peer.NodeID, id, "pruned")
 			},
+			OnPrimaryChanged: func(d contract.PathDecision) {
+				rt.emitEvent(contract.EventPrimaryChanged, peer.NodeID, d.StreamPrimary, d)
+			},
 			OnEmpty: func() {
 				s.mu.Lock()
 				if s.State == contract.SessionActive && s.Links.Count() == 0 {

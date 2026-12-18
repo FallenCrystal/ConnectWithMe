@@ -1,0 +1,49 @@
+{
+  // 编辑器自动补全与静态校验所用的 JSON Schema（运行 `cwm schema dump` 或 `cwm template init` 可自动生成）
+  "$schema": "./cwm.schema.json",
+  "schema_version": "cwm.config/v1",
+  "kind": "profile",
+
+  "profile_meta": {
+    "name": "我的客户端组网配置",
+    "description": "继承 builtin:client-basic 模板，连接到房主并在本地暴露 TCP 服务",
+    "version": "1.0.0"
+  },
+
+  // 继承内嵌标准客户端模板；本文件中只需覆盖需要定制的字段或参数默认值
+  "extends": ["builtin:client-basic"],
+
+  // 参数配置说明（可通过修改此处的 default，或在命令行传入 -p key=value 覆盖）：
+  //   - key_file:        必填，本节点私钥文件路径（使用 `cwm tool auth.noise keygen` 生成）
+  //   - host_public_key: 必填，房主公钥（形如 "base64:..."）
+  //   - host_address:    必填，房主公网地址（如 "host.example.com:17001"）
+  //   - service_id:      可选，默认 "demo-service"
+  //   - local_port:      可选，默认 18080
+  "params": {
+    "key_file": {
+      "type": "string",
+      "default": "./client.cwmkey",
+      "description": "本节点私钥文件路径（相对于本配置文件所在目录）"
+    },
+    "local_port": {
+      "type": "integer",
+      "default": 18080,
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "本地 TCP 服务监听端口"
+    }
+  },
+
+  // 最小必填网络骨架（按 id "default" 与 builtin:client-basic 合并；若需添加额外服务可在此补充）
+  "networks": [
+    {
+      "id": "default",
+      "auth": {
+        "type": "auth.noise",
+        "config": {
+          "key_file": "${param.key_file}"
+        }
+      }
+    }
+  ]
+}

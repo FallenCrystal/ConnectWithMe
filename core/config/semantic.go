@@ -83,6 +83,14 @@ type LoadResult struct {
 
 	resolvedRoot *trackedNode
 	secretPtrs   map[string]bool
+	registry     *registry.Registry
+}
+
+// FilePathRef describes a non-empty schema.FilePath input asset reference in a loaded profile.
+type FilePathRef struct {
+	JSONPointer string
+	Value       schema.FilePath
+	ResolvedAbs string
 }
 
 // ResolvePath resolves p relative to the top-level profile's directory (02 §2, 03 §1.3).
@@ -109,6 +117,345 @@ func (r *LoadResult) PrintResolved(showSecrets bool) ([]byte, error) {
 		redactTrackedNode(cp, nil, r.secretPtrs)
 	}
 	return json.MarshalIndent(cp.toInterface(), "", "  ")
+}
+
+// CollectFilePaths inspects all enabled networks and decoded plugin/connector structs
+// for non-empty schema.FilePath fields, returning references with JSON Pointers matching
+// the original array indices in resolvedRoot. Root.Runtime.LogFile.Path is excluded.
+func (r *LoadResult) CollectFilePaths() []FilePathRef {
+	if r == nil {
+		return nil
+	}
+	reg := r.registry
+	if reg == nil {
+		reg = registry.Default()
+	}
+
+	var refs []FilePathRef
+	for ni, dn := range r.Networks {
+		netCfg := dn.Config
+		if !netCfg.IsEnabled() {
+			continue
+		}
+		netTokens := []string{"networks", strconv.Itoa(ni)}
+
+		// Auth, Mux, PathPolicy
+		collectFilePathsFromValue(reflect.ValueOf(dn.Auth.Config), append(slices.Clone(netTokens), "auth", "config"), r, &refs)
+		collectFilePathsFromValue(reflect.ValueOf(dn.Mux.Config), append(slices.Clone(netTokens), "mux", "config"), r, &refs)
+		collectFilePathsFromValue(reflect.ValueOf(dn.PathPolicy.Config), append(slices.Clone(netTokens), "path_policy", "config"), r, &refs)
+
+		// Outbounds
+		enabledObIdx := -1
+		for oi, rawOb := range netCfg.Outbounds {
+			if !rawOb.IsEnabled() {
+				continue
+			}
+			enabledObIdx++
+			if enabledObIdx >= len(dn.Outbounds) {
+				break
+			}
+			ob := dn.Outbounds[enabledObIdx]
+			collectFilePathsFromValue(reflect.ValueOf(ob.Config), append(slices.Clone(netTokens), "outbounds", strconv.Itoa(oi), "config"), r, &refs)
+		}
+
+		// Inbounds & Decorators
+		enabledInbIdx := -1
+		for ii, rawInb := range netCfg.Inbounds {
+			if !rawInb.IsEnabled() {
+				continue
+			}
+			enabledInbIdx++
+			if enabledInbIdx >= len(dn.Inbounds) {
+				break
+			}
+			di := dn.Inbounds[enabledInbIdx]
+			inbTokens := append(slices.Clone(netTokens), "inbounds", strconv.Itoa(ii))
+			collectFilePathsFromValue(reflect.ValueOf(di.Transport.Config), append(slices.Clone(inbTokens), "transport", "config"), r, &refs)
+
+			enabledDecIdx := -1
+			for decIdx, rawDec := range rawInb.Decorators {
+				if !rawDec.IsEnabled() {
+					continue
+				}
+				enabledDecIdx++
+				if enabledDecIdx >= len(di.Decorators) {
+					break
+				}
+				dec := di.Decorators[enabledDecIdx]
+				collectFilePathsFromValue(reflect.ValueOf(dec.Config), append(slices.Clone(inbTokens), "decorators", strconv.Itoa(decIdx), "config"), r, &refs)
+			}
+		}
+
+		// Upstreams & BootstrapCandidates & Decorators
+		enabledUpIdx := -1
+		for ui, rawUp := range netCfg.Upstreams {
+			if !rawUp.IsEnabled() {
+				continue
+			}
+			enabledUpIdx++
+			if enabledUpIdx >= len(dn.Upstreams) {
+				break
+			}
+			du := dn.Upstreams[enabledUpIdx]
+			upTokens := append(slices.Clone(netTokens), "upstreams", strconv.Itoa(ui))
+
+			enabledCandIdx := -1
+			for ci, rawCand := range rawUp.BootstrapCandidates {
+				if !rawCand.IsEnabled() {
+					continue
+				}
+				enabledCandIdx++
+				if enabledCandIdx >= len(du.Candidates) {
+					break
+				}
+				dc := du.Candidates[enabledCandIdx]
+				cTokens := append(slices.Clone(upTokens), "bootstrap_candidates", strconv.Itoa(ci))
+				collectFilePathsFromValue(reflect.ValueOf(dc.DialSpec), append(slices.Clone(cTokens), "spec"), r, &refs)
+				collectFilePathsFromValue(reflect.ValueOf(dc.LocalOptions), append(slices.Clone(cTokens), "local_options"), r, &refs)
+
+				enabledDecIdx := -1
+				for decIdx, rawDec := range rawCand.Decorators {
+					if !rawDec.IsEnabled() {
+						continue
+					}
+					enabledDecIdx++
+					if enabledDecIdx >= len(dc.Decorators) {
+						break
+					}
+					dec := dc.Decorators[enabledDecIdx]
+					collectFilePathsFromValue(reflect.ValueOf(dec.Config), append(slices.Clone(cTokens), "decorators", strconv.Itoa(decIdx), "config"), r, &refs)
+				}
+			}
+		}
+
+		// Discovery (including CandidateSpecProvider)
+		enabledDiscIdx := -1
+		for di, rawDisc := range netCfg.Discovery {
+			if !rawDisc.IsEnabled() {
+				continue
+			}
+			enabledDiscIdx++
+			if enabledDiscIdx >= len(dn.Discovery) {
+				break
+			}
+			disc := dn.Discovery[enabledDiscIdx]
+			cfgTokens := append(slices.Clone(netTokens), "discovery", strconv.Itoa(di), "config")
+			collectFilePathsFromValue(reflect.ValueOf(disc.Config), cfgTokens, r, &refs)
+
+			if prov, ok := disc.Config.(contract.CandidateSpecProvider); ok {
+				for ci, entry := range prov.CandidateSpecs() {
+					_, connSpec, found := reg.Connector(entry.HandlerType)
+					if !found || connSpec.NewDialSpec == nil {
+						continue
+					}
+					dialSpec := connSpec.NewDialSpec()
+					trimmed := bytes.TrimSpace(entry.Spec)
+					if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+						trimmed = []byte("{}")
+					}
+					if err := json.Unmarshal(trimmed, dialSpec); err != nil {
+						continue
+					}
+					specTokens := append(slices.Clone(cfgTokens), "candidates", strconv.Itoa(ci), "spec")
+					collectFilePathsFromValue(reflect.ValueOf(dialSpec), specTokens, r, &refs)
+				}
+			}
+		}
+
+		// Services & Codecs
+		enabledSvcIdx := -1
+		for si, rawSvc := range netCfg.Services {
+			if !rawSvc.IsEnabled() {
+				continue
+			}
+			enabledSvcIdx++
+			if enabledSvcIdx >= len(dn.Services) {
+				break
+			}
+			ds := dn.Services[enabledSvcIdx]
+			sTokens := append(slices.Clone(netTokens), "services", strconv.Itoa(si))
+			collectFilePathsFromValue(reflect.ValueOf(ds.Service.Config), append(slices.Clone(sTokens), "service", "config"), r, &refs)
+
+			enabledCodecIdx := -1
+			for ci, rawCd := range rawSvc.Codecs {
+				if !rawCd.IsEnabled() {
+					continue
+				}
+				enabledCodecIdx++
+				if enabledCodecIdx >= len(ds.Codecs) {
+					break
+				}
+				cd := ds.Codecs[enabledCodecIdx]
+				collectFilePathsFromValue(reflect.ValueOf(cd.Config), append(slices.Clone(sTokens), "codecs", strconv.Itoa(ci), "config"), r, &refs)
+			}
+		}
+
+		// DialProfiles
+		for pi, ddp := range dn.DialProfiles {
+			pTokens := append(slices.Clone(netTokens), "connection", "candidate_policy", "dial_profiles", strconv.Itoa(pi))
+			if ddp.LocalOptions != nil {
+				collectFilePathsFromValue(reflect.ValueOf(ddp.LocalOptions), append(slices.Clone(pTokens), "local_options"), r, &refs)
+			}
+			enabledDecIdx := -1
+			for decIdx, rawDec := range ddp.Profile.Decorators {
+				if !rawDec.IsEnabled() {
+					continue
+				}
+				enabledDecIdx++
+				if enabledDecIdx >= len(ddp.Decorators) {
+					break
+				}
+				dec := ddp.Decorators[enabledDecIdx]
+				collectFilePathsFromValue(reflect.ValueOf(dec.Config), append(slices.Clone(pTokens), "decorators", strconv.Itoa(decIdx), "config"), r, &refs)
+			}
+		}
+	}
+	return refs
+}
+
+func collectFilePathsFromValue(v reflect.Value, tokens []string, r *LoadResult, out *[]FilePathRef) {
+	if !v.IsValid() {
+		return
+	}
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return
+		}
+		v = v.Elem()
+	}
+	if v.Type() == filePathType {
+		s := v.String()
+		if s != "" {
+			fp := schema.FilePath(s)
+			*out = append(*out, FilePathRef{
+				JSONPointer: formatJSONPointer(tokens),
+				Value:       fp,
+				ResolvedAbs: r.ResolvePath(fp),
+			})
+		}
+		return
+	}
+	switch v.Kind() {
+	case reflect.Struct:
+		t := v.Type()
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			name, embed := structFieldJSONName(f)
+			if name == "-" {
+				continue
+			}
+			if embed {
+				collectFilePathsFromValue(v.Field(i), tokens, r, out)
+				continue
+			}
+			collectFilePathsFromValue(v.Field(i), append(slices.Clone(tokens), name), r, out)
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			collectFilePathsFromValue(v.Index(i), append(slices.Clone(tokens), strconv.Itoa(i)), r, out)
+		}
+	case reflect.Map:
+		if v.Type().Key().Kind() == reflect.String {
+			keys := v.MapKeys()
+			slices.SortFunc(keys, func(a, b reflect.Value) int {
+				return strings.Compare(a.String(), b.String())
+			})
+			for _, k := range keys {
+				collectFilePathsFromValue(v.MapIndex(k), append(slices.Clone(tokens), k.String()), r, out)
+			}
+		}
+	}
+}
+
+// ResolvedBundleJSON returns a self-contained resolved JSON configuration suitable for `cwm bundle`:
+// extends and params are stripped, $schema is preserved, profile_meta.name is optionally overridden,
+// and asset paths in rewrites (keyed by JSON Pointer) are replaced with the given values.
+func (r *LoadResult) ResolvedBundleJSON(rewrites map[string]string, profileNameOverride string) ([]byte, error) {
+	if r == nil || r.resolvedRoot == nil {
+		return nil, fmt.Errorf("config: no resolved configuration available")
+	}
+	cp := r.resolvedRoot.clone()
+	cp.deleteMember("extends")
+	cp.deleteMember("params")
+
+	if profileNameOverride != "" {
+		if pm, pmOrig, ok := cp.getMember("profile_meta"); ok && pm != nil && pm.Kind == kindObject {
+			pm.setMember("name", pmOrig, makeStringNode(profileNameOverride, pmOrig))
+		} else {
+			cp.setMember("profile_meta", cp.Origin, makeObjectNode(
+				cp.Origin,
+				trackedMember{Key: "name", KeyOrigin: cp.Origin, Value: makeStringNode(profileNameOverride, cp.Origin)},
+			))
+		}
+	}
+
+	if len(rewrites) > 0 {
+		ptrs := make([]string, 0, len(rewrites))
+		for ptr := range rewrites {
+			ptrs = append(ptrs, ptr)
+		}
+		slices.Sort(ptrs)
+		for _, ptr := range ptrs {
+			if err := setTrackedStringAtPointer(cp, ptr, rewrites[ptr]); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return json.MarshalIndent(cp.toInterface(), "", "  ")
+}
+
+func setTrackedStringAtPointer(root *trackedNode, ptr, newVal string) error {
+	if root == nil || !strings.HasPrefix(ptr, "/") {
+		return fmt.Errorf("config: invalid rewrite JSON pointer %q", ptr)
+	}
+	rawTokens := strings.Split(strings.TrimPrefix(ptr, "/"), "/")
+	cur := root
+	for i := 0; i < len(rawTokens)-1; i++ {
+		tok := unescapeJSONPointerToken(rawTokens[i])
+		switch cur.Kind {
+		case kindObject:
+			next, _, ok := cur.getMember(tok)
+			if !ok || next == nil {
+				return fmt.Errorf("config: rewrite pointer %q: missing object key %q", ptr, tok)
+			}
+			cur = next
+		case kindArray:
+			idx := parseArrayIdx(tok)
+			if idx < 0 || idx >= len(cur.Elems) {
+				return fmt.Errorf("config: rewrite pointer %q: invalid array index %q", ptr, tok)
+			}
+			cur = cur.Elems[idx]
+		default:
+			return fmt.Errorf("config: rewrite pointer %q: cannot traverse non-container at %q", ptr, tok)
+		}
+	}
+
+	lastTok := unescapeJSONPointerToken(rawTokens[len(rawTokens)-1])
+	switch cur.Kind {
+	case kindObject:
+		existing, orig, ok := cur.getMember(lastTok)
+		if !ok {
+			return fmt.Errorf("config: rewrite pointer %q: missing target key %q", ptr, lastTok)
+		}
+		if existing != nil {
+			orig = existing.Origin
+		}
+		cur.setMember(lastTok, orig, makeStringNode(newVal, orig))
+		return nil
+	case kindArray:
+		idx := parseArrayIdx(lastTok)
+		if idx < 0 || idx >= len(cur.Elems) {
+			return fmt.Errorf("config: rewrite pointer %q: invalid target array index %q", ptr, lastTok)
+		}
+		cur.Elems[idx] = makeStringNode(newVal, cur.Elems[idx].Origin)
+		return nil
+	default:
+		return fmt.Errorf("config: rewrite pointer %q: target parent is not object or array", ptr)
+	}
 }
 
 func redactTrackedNode(n *trackedNode, tokens []string, secretPtrs map[string]bool) {
