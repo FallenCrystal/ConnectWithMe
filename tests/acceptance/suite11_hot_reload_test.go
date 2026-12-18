@@ -441,6 +441,18 @@ func TestSuite11_AuthorizedPeersRevocation_ImmediateKick_ZeroByteLoss(t *testing
 		t.Fatalf("revConn read: %v", err)
 	}
 
+	// Edit ONLY peers.jsonc and run side-effect-free config.Load before starting the active 1 MiB stream,
+	// so hostEng.Reload executes right in the middle of keptConn's active transfer and kickStart measures
+	// actual revocation latency without 33-plugin JSON Schema compilation overhead under -race.
+	writePeers(true)
+	newLoad, err := config.Load(config.LoadOptions{
+		ProfilePath: hostPath,
+		Registry:    registry.Default(),
+	})
+	if err != nil {
+		t.Fatalf("config.Load after peer revocation: %v", err)
+	}
+
 	// Start continuous full-duplex 1 MiB transfer on the unrevoked client's TCP connection.
 	const totalBytes = 1024 * 1024
 	payload := make([]byte, totalBytes)
@@ -496,18 +508,10 @@ func TestSuite11_AuthorizedPeersRevocation_ImmediateKick_ZeroByteLoss(t *testing
 		keptTransferErr <- nil
 	}()
 
-	// Wait until data is actively flowing on keptConn, then edit ONLY peers.jsonc and reload Host!
+	// Wait until data is actively flowing on keptConn, then trigger Host reload immediately!
 	<-startedFlow
-	writePeers(true)
 
 	kickStart := time.Now()
-	newLoad, err := config.Load(config.LoadOptions{
-		ProfilePath: hostPath,
-		Registry:    registry.Default(),
-	})
-	if err != nil {
-		t.Fatalf("config.Load after peer revocation: %v", err)
-	}
 	summary, err := hostEng.Reload(ctx, newLoad, "api")
 	if err != nil {
 		t.Fatalf("hostEng.Reload after peer revocation: %v", err)
